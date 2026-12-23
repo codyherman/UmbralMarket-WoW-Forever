@@ -82,15 +82,29 @@ function UI:Create()
 		{ id = "bubble",   label = "Bubble Chart" },
 		{ id = "crafts",   label = "Cooldowns & Crafts" },
 		{ id = "raid",     label = "Raid Guide" },
+		{ id = "favorites", label = "Favorites" }, -- v1.0.4: Favorites is its own top-level tab
 	}
 	self.tabBtns = {}
+	-- v1.0.4: five tabs now; start a bit earlier and tighten gaps so Favorites clears the freshness text at min width
 	local tx = 270
 	for _, td in ipairs(tabDefs) do
+		local tabId = td.id -- captured per tab
 		local b = T.CreatePill(f, td.label, 26, function()
-			UI:ShowTab(td.id)
+			UI:ShowTab(tabId)
 		end)
+		if tabId == "favorites" then
+			local st = b:CreateTexture(nil, "OVERLAY")
+			st:SetSize(13, 13)
+			st:SetPoint("LEFT", 8, 0)
+			st:SetTexture(NS.STAR_TEXTURE)
+			b.star = st
+			b.text:ClearAllPoints()
+			b.text:SetPoint("LEFT", st, "RIGHT", 4, 0)
+			b:SetWidth(math.max(52, (b.text:GetStringWidth() or 54) + 20) + 17) -- room for the star (width not laid out yet)
+			NS.PaintStar(st, true, false)
+		end
 		b:SetPoint("TOPLEFT", tx, -34)
-		tx = tx + b:GetWidth() + 6
+		tx = tx + b:GetWidth() + 4
 		self.tabBtns[td.id] = b
 	end
 
@@ -154,6 +168,7 @@ function UI:Create()
 		bubble   = NS.BubbleTab:Create(content),
 		crafts   = NS.CraftsTab:Create(content),
 		raid     = NS.RaidTab:Create(content),
+		favorites = NS.FavoritesTab:Create(content),
 	}
 
 	-- Bottom-right resize grip (double-click to reset)
@@ -216,7 +231,8 @@ function UI:ShowTab(tabId)
 	if tabId == "overview" then NS.OverviewTab:Refresh()
 	elseif tabId == "bubble" then NS.BubbleTab:Refresh()
 	elseif tabId == "crafts" then NS.CraftsTab:Refresh()
-	elseif tabId == "raid" then NS.RaidTab:Refresh() end
+	elseif tabId == "raid" then NS.RaidTab:Refresh()
+	elseif tabId == "favorites" then NS.FavoritesTab:Refresh() end
 end
 
 function UI:Toggle()

@@ -461,19 +461,21 @@ function NS.Print(msg)
 end
 
 -- ---------------------------------------------------------------------------
--- v1.0.3: Known recipes per character (Cooldowns & Crafts "Known / Not Known" toggle).
+-- v1.0.3/v1.0.4: Known recipes per character (Cooldowns & Crafts "Known / Not Known" toggle).
 -- UmbralMarketDB.knownCrafts[charKey] = {
 --   scannedProfs = { [prof] = true }, profs = { [prof] = { ids = {}, names = {} } },
---   spells = { [recipeSpellId] = true|false }, noProf = { [prof] = true } }
+--   spells = { [recipeSpellId] = true }, noProf = { [prof] = true }, healVer = 104 }
 --
 -- WoW Forever (Interface 16001) uses the modern profession window (C_TradeSkillUI), the same API
 -- AlchemyStocks / CraftProfit use there, and the Classic GetNumTradeSkills() API may be missing or empty.
--- Sources, in order:
---   1. IsPlayerSpell / IsSpellKnown on each recipe's spell id (works at login, no window needed).
---   2. C_TradeSkillUI recipe list (learned flag) when a profession window is open.
---   3. Classic GetNumTradeSkills / GetNumCrafts windows (fallback).
---   4. GetProfessions(): a profession the character does not have means its recipes are Not Known.
--- A profession's saved window list is only replaced when the scan actually found recipes.
+-- Sources:
+--   1. C_TradeSkillUI recipe list (learned flag) when a profession window is open. Authoritative.
+--   2. Classic GetNumTradeSkills / GetNumCrafts windows (fallback). Authoritative.
+--   3. IsPlayerSpell / IsSpellKnown on each recipe's spell id: on WoW Forever these return false for
+--      almost every crafting recipe, so a TRUE answer counts as known, a false answer means nothing.
+--   4. CraftProfit's saved learned recipes for this character (supplement, only adds known recipes).
+--   5. GetProfessions(): a profession the character does not have means its recipes are Not Known.
+-- A profession counts as scanned only when a real scan recorded at least one learned recipe.
 -- ---------------------------------------------------------------------------
 local function CharKey()
 	local n = (UnitName and UnitName("player")) or "Player"
@@ -481,6 +483,76 @@ local function CharKey()
 	return tostring(n) .. "-" .. tostring(realm)
 end
 NS.KnownCharKey = CharKey
+
+local KNOWN_HEAL_VER = 104
+
+local CANON_PROFS = { "Alchemy", "Blacksmithing", "Enchanting", "Engineering", "Leatherworking", "Tailoring",
+	"Cooking", "First Aid", "Fishing", "Mining", "Herbalism", "Skinning" }
+
+-- "Classic Alchemy", "Alchemy (Classic)", "alchemy" -> "Alchemy". nil when no canonical name is inside.
+function NS.NormalizeProfName(raw)
+	if type(raw) ~= "string" or raw == "" then return nil end
+	local low = raw:lower()
+	for _, p in ipairs(CANON_PROFS) do
+		if low == p:lower() then return p end
+	end
+	for _, p in ipairs(CANON_PROFS) do
+		if low:find(p:lower(), 1, true) then return p end
+	end
+	return nil
+end
+local NormalizeProfName = NS.NormalizeProfName
+
+local function ProfHasData(e)
+	if type(e) ~= "table" then return false end
+	for _ in pairs(type(e.ids) == "table" and e.ids or {}) do return true end
+	for _ in pairs(type(e.names) == "table" and e.names or {}) do return true end
+	return false
+end
+
+-- One-time repair of v1.0.3 saved data: drop every recorded "false" spell (IsPlayerSpell false answers),
+-- drop professions marked scanned without any recorded learned recipe, merge non-canonical profession
+-- keys ("Classic Alchemy") into the canonical one, and reset noProf (recomputed on the next scan).
+local function HealKnownStore(st)
+	if st.healVer == KNOWN_HEAL_VER then return end
+	for id, v in pairs(st.spells) do
+		if v ~= true then st.spells[id] = nil end
+	end
+	local function MergeKey(tbl, from, to)
+		local src = tbl[from]
+		if type(src) ~= "table" then return end
+		local dst = tbl[to]
+		if type(dst) ~= "table" then dst = { ids = {}, names = {} }; tbl[to] = dst end
+		dst.ids = type(dst.ids) == "table" and dst.ids or {}
+		dst.names = type(dst.names) == "table" and dst.names or {}
+		for k in pairs(type(src.ids) == "table" and src.ids or {}) do dst.ids[k] = true end
+		for k in pairs(type(src.names) == "table" and src.names or {}) do dst.names[k] = true end
+	end
+	for prof in pairs(st.profs) do
+		local canon = NormalizeProfName(prof)
+		if canon and canon ~= prof then
+			MergeKey(st.profs, prof, canon)
+			st.profs[prof] = nil
+			if st.scannedProfs[prof] then st.scannedProfs[canon] = true end
+			st.scannedProfs[prof] = nil
+		end
+	end
+	for prof in pairs(st.scannedProfs) do
+		local canon = NormalizeProfName(prof)
+		if canon and canon ~= prof then
+			if ProfHasData(st.profs[canon]) then st.scannedProfs[canon] = true end
+			st.scannedProfs[prof] = nil
+		end
+	end
+	for prof in pairs(st.scannedProfs) do
+		if not ProfHasData(st.profs[prof]) then
+			-- scanned with nothing recorded: a v1.0.3 spell-API false positive or an empty scan
+			st.scannedProfs[prof] = nil
+		end
+	end
+	st.noProf = {}
+	st.healVer = KNOWN_HEAL_VER
+end
 
 local function KnownStore(create)
 	local db = NS.db
@@ -500,6 +572,7 @@ local function KnownStore(create)
 	if type(st.profs) ~= "table" then st.profs = {} end
 	if type(st.spells) ~= "table" then st.spells = {} end
 	if type(st.noProf) ~= "table" then st.noProf = {} end
+	HealKnownStore(st)
 	return st
 end
 NS.GetKnownStore = KnownStore
@@ -534,44 +607,46 @@ local function RecipeList()
 	return nil
 end
 
+-- Only stores when the scan found at least one learned recipe, so a profession is never
+-- overwritten (or marked scanned) with an empty result.
 local function StoreProf(prof, ids, names, spells, found)
 	local st = KnownStore(true)
 	if not st or not prof or prof == "" then return false end
-	if not found or found <= 0 then return false end -- never wipe a saved list with an empty scan
+	prof = NormalizeProfName(prof) or prof
+	if not found or found <= 0 then return false end
 	st.profs[prof] = { ids = ids, names = names }
 	st.scannedProfs[prof] = true
 	st.noProf[prof] = nil
 	if spells then
-		for id, v in pairs(spells) do st.spells[id] = v end
+		for id, v in pairs(spells) do
+			if v == true then
+				st.spells[id] = true
+			elseif v == false and st.spells[id] == true then
+				-- the open window says this recipe is not learned: drop the stale true
+				st.spells[id] = nil
+			end
+		end
 	end
 	return true
 end
 
--- 1) Spellbook checks: IsPlayerSpell / IsSpellKnown on the recipe spell id.
-local function SpellKnown(spell)
-	if not spell then return nil end
-	local answered = false
+-- Spellbook checks: IsPlayerSpell / IsSpellKnown. Only a TRUE answer is trusted (see header).
+local function SpellKnownTrue(spell)
+	if not spell then return false end
 	for _, fn in ipairs({ IsPlayerSpell, IsSpellKnown }) do
 		if type(fn) == "function" then
 			local ok, v = pcall(fn, spell)
-			if ok and v ~= nil then
-				answered = true
-				if v then return true end
-			end
+			if ok and v then return true end
 		end
 	end
 	if C_SpellBook and type(C_SpellBook.IsSpellKnown) == "function" then
 		local ok, v = pcall(C_SpellBook.IsSpellKnown, spell)
-		if ok and v ~= nil then
-			answered = true
-			if v then return true end
-		end
+		if ok and v then return true end
 	end
-	if not answered then return nil end
 	return false
 end
 
--- Professions the character has, from GetProfessions / GetProfessionInfo. nil if unknown.
+-- Professions the character has, from GetProfessions / GetProfessionInfo (canonical names). nil if unknown.
 function NS.GetPlayerProfessions()
 	if type(GetProfessions) ~= "function" or type(GetProfessionInfo) ~= "function" then return nil end
 	local ok, a, b, c, d, e, f = pcall(GetProfessions)
@@ -580,7 +655,10 @@ function NS.GetPlayerProfessions()
 	for _, idx in ipairs({ a or false, b or false, c or false, d or false, e or false, f or false }) do
 		if idx then
 			local ok2, name = pcall(GetProfessionInfo, idx)
-			if ok2 and type(name) == "string" and name ~= "" then set[name] = true; any = true end
+			if ok2 and type(name) == "string" and name ~= "" then
+				set[NormalizeProfName(name) or name] = true
+				any = true
+			end
 		end
 	end
 	if not any then return nil end
@@ -594,8 +672,6 @@ function NS.ScanKnownSpells()
 	if not st then return false end
 	local changed = false
 	local profs = NS.GetPlayerProfessions()
-	local spellApi = (type(IsPlayerSpell) == "function") or (type(IsSpellKnown) == "function")
-		or (C_SpellBook and type(C_SpellBook.IsSpellKnown) == "function") or false
 	for _, rec in ipairs(list) do
 		local prof = (rec.prof and rec.prof ~= "") and rec.prof or "Other"
 		if profs and not profs[prof] then
@@ -603,19 +679,31 @@ function NS.ScanKnownSpells()
 		elseif profs and profs[prof] and st.noProf[prof] then
 			st.noProf[prof] = nil; changed = true
 		end
-		if spellApi and rec.id then
-			local k = SpellKnown(rec.id)
-			if k ~= nil and st.spells[rec.id] ~= k then
-				st.spells[rec.id] = k
-				changed = true
-			end
-			if k ~= nil and profs and profs[prof] and not st.scannedProfs[prof] then
-				st.scannedProfs[prof] = true
-				changed = true
-			end
+		-- v1.0.4: only record positives; never write false and never mark a profession scanned here
+		if rec.id and st.spells[rec.id] ~= true and SpellKnownTrue(rec.id) then
+			st.spells[rec.id] = true
+			changed = true
 		end
 	end
 	return changed
+end
+
+-- Output item of a modern recipe: item link first, then the schematic's outputItemID
+-- (GetRecipeItemLink is often nil for uncached items on WoW Forever; CraftProfit reads
+-- C_TradeSkillUI.GetRecipeSchematic(recipeID, false).outputItemID the same way).
+local function ModernOutputItemID(T, id)
+	if type(T.GetRecipeItemLink) == "function" then
+		local okL, link = pcall(T.GetRecipeItemLink, id)
+		local iid = okL and ItemIDFromLink(link) or nil
+		if iid and iid > 0 then return iid end
+	end
+	if type(T.GetRecipeSchematic) == "function" then
+		local okS, sch = pcall(T.GetRecipeSchematic, id, false)
+		if okS and type(sch) == "table" and type(sch.outputItemID) == "number" and sch.outputItemID > 0 then
+			return sch.outputItemID
+		end
+	end
+	return nil
 end
 
 -- 2) Modern profession window (WoW Forever / retail-style C_TradeSkillUI).
@@ -627,47 +715,57 @@ function NS.ScanTradeSkillUI()
 	if T.IsNPCCrafting then local ok, v = pcall(T.IsNPCCrafting); if ok and v then return false end end
 	local ok, ids = pcall(T.GetAllRecipeIDs)
 	if not ok or type(ids) ~= "table" or #ids == 0 then return false end
-	local prof
+	local profNames = {}
 	if type(T.GetBaseProfessionInfo) == "function" then
 		local okP, info = pcall(T.GetBaseProfessionInfo)
 		if okP and type(info) == "table" then
-			prof = info.parentProfessionName or info.professionName
+			profNames[#profNames + 1] = info.parentProfessionName
+			profNames[#profNames + 1] = info.professionName
 		end
 	end
-	if (type(prof) ~= "string" or prof == "") and type(T.GetChildProfessionInfo) == "function" then
+	if type(T.GetChildProfessionInfo) == "function" then
 		local okP, info = pcall(T.GetChildProfessionInfo)
-		if okP and type(info) == "table" then prof = info.parentProfessionName or info.professionName end
+		if okP and type(info) == "table" then
+			profNames[#profNames + 1] = info.parentProfessionName
+			profNames[#profNames + 1] = info.professionName
+		end
+	end
+	local prof
+	for _, nm in ipairs(profNames) do
+		prof = NormalizeProfName(nm)
+		if prof then break end
 	end
 	local bySpell = {}
 	for _, rec in ipairs(RecipeList() or {}) do bySpell[rec.id] = (rec.prof and rec.prof ~= "") and rec.prof or "Other" end
 	local ids_, names, spells = {}, {}, {}
-	local found, hits = 0, 0
+	local found = 0
 	local profVotes = {}
 	for _, id in ipairs(ids) do
 		local ok2, info = pcall(T.GetRecipeInfo, id)
 		if ok2 and type(info) == "table" then
-			if bySpell[id] then hits = hits + 1; profVotes[bySpell[id]] = (profVotes[bySpell[id]] or 0) + 1 end
-			if info.learned ~= false then
+			if bySpell[id] then profVotes[bySpell[id]] = (profVotes[bySpell[id]] or 0) + 1 end
+			-- CraftProfit treats a truthy info.learned as learned
+			if info.learned then
 				found = found + 1
 				spells[id] = true
 				AddName(names, info.name)
-				if type(T.GetRecipeItemLink) == "function" then
-					local okL, link = pcall(T.GetRecipeItemLink, id)
-					local iid = okL and ItemIDFromLink(link) or nil
-					if iid then ids_[iid] = true end
-				end
+				local iid = ModernOutputItemID(T, id)
+				if iid then ids_[iid] = true end
 			else
 				spells[id] = false
 			end
 		end
 	end
-	if type(prof) ~= "string" or prof == "" then
+	if not prof then
 		local best, bn = nil, 0
 		for p, n in pairs(profVotes) do if n > bn then best, bn = p, n end end
 		prof = best
 	end
+	if not prof then
+		for _, nm in ipairs(profNames) do if type(nm) == "string" and nm ~= "" then prof = nm; break end end
+	end
 	if type(prof) ~= "string" or prof == "" then return false end
-	return StoreProf(prof, ids_, names, spells, math.max(found, hits))
+	return StoreProf(prof, ids_, names, spells, found)
 end
 
 -- 3a) Classic trade-skill window (Alchemy, Tailoring, ...).
@@ -681,6 +779,7 @@ function NS.ScanTradeSkills()
 		if ok then prof = line end
 	end
 	if type(prof) ~= "string" or prof == "" or prof == "UNKNOWN" then return false end
+	prof = NormalizeProfName(prof) or prof
 	local ids, names, spells = {}, {}, {}
 	local found = 0
 	for i = 1, n do
@@ -714,6 +813,7 @@ function NS.ScanCrafts()
 		if ok then prof = line end
 	end
 	if type(prof) ~= "string" or prof == "" or prof == "UNKNOWN" then return false end
+	prof = NormalizeProfName(prof) or prof
 	local ids, names = {}, {}
 	local found = 0
 	for i = 1, n do
@@ -731,6 +831,95 @@ function NS.ScanCrafts()
 	return StoreProf(prof, ids, names, nil, found)
 end
 
+-- 4) CraftProfit supplement: CraftProfitDB.learned[charKey] = { [recipeID] = true } (runtime form) or a
+-- comma list of base-36 recipe ids (packed form on disk). Read-only; only ever adds known recipes.
+local function CraftProfitLearnedForChar()
+	local cp = CraftProfitDB
+	if type(cp) ~= "table" or type(cp.learned) ~= "table" then return nil end
+	local first, surname
+	if UnitName then first, surname = UnitName("player") end
+	if type(first) ~= "string" or first == "" then return nil end
+	local full = first
+	if type(surname) == "string" and surname ~= "" then full = first .. " " .. surname end
+	local realms = {}
+	if GetNormalizedRealmName then
+		local ok, r = pcall(GetNormalizedRealmName)
+		if ok and type(r) == "string" and r ~= "" then realms[r:lower()] = true end
+	end
+	if GetRealmName then
+		local ok, r = pcall(GetRealmName)
+		if ok and type(r) == "string" and r ~= "" then
+			realms[(r:gsub("[%s%-']", "")):lower()] = true
+			realms[r:lower()] = true
+		end
+	end
+	local function RealmOK(r)
+		if not r then return false end
+		r = r:lower()
+		return realms[r] == true or r == "unknown"
+	end
+	local out, n = {}, 0
+	local function AddSet(set)
+		if type(set) == "table" then
+			for id, v in pairs(set) do
+				id = tonumber(id)
+				if id and v then out[id] = true; n = n + 1 end
+			end
+		elseif type(set) == "string" then
+			for tok in set:gmatch("[^,%s]+") do
+				local id = tonumber(tok, 36)
+				if id and id > 0 then out[id] = true; n = n + 1 end
+			end
+		end
+	end
+	-- prefer the full "First Surname-Realm" key
+	local gotFull = false
+	for key, set in pairs(cp.learned) do
+		if type(key) == "string" then
+			local nm, r = key:match("^(.-)%-(.*)$")
+			if nm == full and RealmOK(r) then AddSet(set); gotFull = true end
+		end
+	end
+	-- fall back to the legacy "First-Realm" key (only when no full-name entry exists)
+	if not gotFull then
+		for key, set in pairs(cp.learned) do
+			if type(key) == "string" then
+				local nm, r = key:match("^(.-)%-(.*)$")
+				if nm == first and RealmOK(r) then AddSet(set) end
+			end
+		end
+	end
+	if n == 0 then return nil end
+	return out
+end
+
+function NS.ScanCraftProfitLearned()
+	local learned = CraftProfitLearnedForChar()
+	if not learned then return false end
+	local st = KnownStore(true)
+	if not st then return false end
+	local changed = false
+	local bySpell = {}
+	for _, rec in ipairs(RecipeList() or {}) do if rec.id then bySpell[rec.id] = rec end end
+	for id in pairs(learned) do
+		local rec = bySpell[id]
+		if rec then
+			if st.spells[id] ~= true then st.spells[id] = true; changed = true end
+			local prof = (rec.prof and rec.prof ~= "") and rec.prof or "Other"
+			local e = st.profs[prof]
+			if type(e) ~= "table" then e = { ids = {}, names = {} }; st.profs[prof] = e end
+			e.ids = type(e.ids) == "table" and e.ids or {}
+			e.names = type(e.names) == "table" and e.names or {}
+			if rec.prod and not e.ids[rec.prod] then e.ids[rec.prod] = true; changed = true end
+			local had = rec.name and e.names[rec.name:lower()]
+			AddName(e.names, rec.name)
+			if rec.name and not had then changed = true end
+			if not st.scannedProfs[prof] then st.scannedProfs[prof] = true; changed = true end
+		end
+	end
+	return changed
+end
+
 -- Runs every available scan. Returns true if anything changed.
 function NS.ScanAllKnown()
 	if not NS.db then return false end
@@ -738,7 +927,8 @@ function NS.ScanAllKnown()
 	local b = NS.ScanTradeSkillUI()
 	local c = NS.ScanTradeSkills()
 	local d = NS.ScanCrafts()
-	return (a or b or c or d) and true or false
+	local e = NS.ScanCraftProfitLearned()
+	return (a or b or c or d or e) and true or false
 end
 
 local function ProfEntry(prof)
@@ -754,12 +944,26 @@ function NS.IsProfScanned(prof)
 	return ProfEntry(prof) ~= nil
 end
 
+-- True when this profession has at least one recorded learned recipe on this character.
+function NS.ProfHasKnownRecipes(prof)
+	local st = KnownStore(false)
+	if not st or not prof then return false end
+	return ProfHasData(st.profs[prof])
+end
+
+-- True / false when GetProfessions can tell; nil when unknown.
+function NS.PlayerHasProfession(prof)
+	local profs = NS.GetPlayerProfessions()
+	if not profs or not prof then return nil end
+	return profs[prof] == true
+end
+
 function NS.HasAnyScannedProf()
 	local st = KnownStore(false)
 	if not st then return false end
 	for _, v in pairs(st.scannedProfs) do if v then return true end end
 	for _, v in pairs(st.noProf) do if v then return true end end
-	for _, v in pairs(st.spells) do if v ~= nil then return true end end
+	for _, v in pairs(st.spells) do if v == true then return true end end
 	return false
 end
 
@@ -780,9 +984,8 @@ function NS.IsCraftKnown(row)
 		if row.name and names["~" .. (NormName(row.name) or "")] then return true end
 		if row.prodName and names["~" .. (NormName(row.prodName) or "")] then return true end
 	end
-	if st and row.recipeId and st.spells[row.recipeId] == false then return false end
 	if st and st.noProf[prof] then return false end
-	if e then return false end
+	if e and ProfHasData(e) then return false end
 	return nil
 end
 
@@ -927,15 +1130,19 @@ if CreateFrame then
 	local boot = CreateFrame("Frame")
 	boot:RegisterEvent("ADDON_LOADED")
 	boot:RegisterEvent("PLAYER_LOGIN")
-	for _, ev in ipairs({ "TRADE_SKILL_SHOW", "TRADE_SKILL_UPDATE", "TRADE_SKILL_LIST_UPDATE", "CRAFT_SHOW", "CRAFT_UPDATE",
-		"PLAYER_ENTERING_WORLD", "SPELLS_CHANGED", "SKILL_LINES_CHANGED", "NEW_RECIPE_LEARNED", "LEARNED_SPELL_IN_TAB" }) do
+	-- pcall: Classic clients without a given modern event never error
+	for _, ev in ipairs({ "TRADE_SKILL_SHOW", "TRADE_SKILL_UPDATE", "TRADE_SKILL_LIST_UPDATE", "TRADE_SKILL_DATA_SOURCE_CHANGED",
+		"CRAFT_SHOW", "CRAFT_UPDATE", "PLAYER_ENTERING_WORLD", "SPELLS_CHANGED", "SKILL_LINES_CHANGED",
+		"NEW_RECIPE_LEARNED", "LEARNED_SPELL_IN_TAB" }) do
 		pcall(boot.RegisterEvent, boot, ev)
 	end
 	boot:SetScript("OnEvent", function(_, event, arg1)
-		if event == "TRADE_SKILL_SHOW" or event == "CRAFT_SHOW" then
+		if event == "TRADE_SKILL_SHOW" or event == "CRAFT_SHOW" or event == "TRADE_SKILL_LIST_UPDATE"
+			or event == "TRADE_SKILL_DATA_SOURCE_CHANGED" then
+			-- scan now and again 0.25s later (profession data can arrive a moment after the event)
 			if NS.db then NS.ScheduleKnownScan(0.25) end
 			return
-		elseif event == "TRADE_SKILL_UPDATE" or event == "TRADE_SKILL_LIST_UPDATE" or event == "CRAFT_UPDATE"
+		elseif event == "TRADE_SKILL_UPDATE" or event == "CRAFT_UPDATE"
 			or event == "PLAYER_ENTERING_WORLD" or event == "SPELLS_CHANGED" or event == "SKILL_LINES_CHANGED"
 			or event == "NEW_RECIPE_LEARNED" or event == "LEARNED_SPELL_IN_TAB" then
 			if NS.db then NS.ScheduleKnownScan(event == "PLAYER_ENTERING_WORLD" and 1.0 or nil) end
@@ -952,6 +1159,9 @@ if CreateFrame then
 				UmbralMarketDB.subView = "all"
 				UmbralMarketDB.activeTab = "crafts"
 			end
+			-- v1.0.4: the per-tab Favorites filters are gone (Favorites is a top-level tab); clear any saved ones
+			UmbralMarketDB.favOnly = false
+			if UmbralMarketDB.craftKind == "favorites" then UmbralMarketDB.craftKind = "all" end
 			if NS.Engine and NS.Engine.Build then
 				NS.Engine:Build()
 			end
@@ -999,10 +1209,8 @@ if CreateFrame then
 			if NS.UI then NS.UI:ShowTab("crafts") end
 			return
 		elseif cmd == "favorites" or cmd == "fav" or cmd == "favs" then
-			if NS.UI then
-				NS.db.favOnly = not NS.db.favOnly
-				NS.UI:ShowTab("overview")
-			end
+			-- v1.0.4: Favorites is its own top-level tab
+			if NS.UI then NS.UI:ShowTab("favorites") end
 			return
 		elseif cmd == "help" then
 			NS.Print("Commands: /um (toggle), /um cheap | dear | low | cd | crafts | favorites | bubble | raid | reset")

@@ -306,37 +306,7 @@ function OV:Create(parent)
 		self.catButtons[cat.id] = b
 	end
 
-	-- Favorites filter pill (filter bar, left of the item count and search box): star icon + "Favorites (n)"
-	local favBtn = T.CreatePill(bar1, "Favorites (0)", 24, function()
-		NS.db.favOnly = not NS.db.favOnly
-		OV:Refresh()
-	end)
-	local favStar = favBtn:CreateTexture(nil, "OVERLAY")
-	favStar:SetSize(13, 13)
-	favStar:SetPoint("LEFT", 7, 0)
-	favStar:SetTexture(NS.STAR_TEXTURE)
-	favBtn.star = favStar
-	favBtn.text:ClearAllPoints()
-	favBtn.text:SetPoint("LEFT", favStar, "RIGHT", 3, 0)
-	-- placed at the end of the view tab strip by OV:LayoutToolbar()
-	favBtn:SetPoint("LEFT", px, 0)
-	favBtn:SetScript("OnEnter", function(self)
-		if not self.active then
-			self:SetBackdropBorderColor(C.bronze[1], C.bronze[2], C.bronze[3], 0.65)
-			self.text:SetTextColor(unpack(C.text))
-		end
-		if not GameTooltip then return end
-		GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
-		GameTooltip:SetText("Favorites", 1, 0.82, 0.1)
-		GameTooltip:AddLine(NS.db.favOnly and "Showing only your favorite items. Click to show all." or "Show only your favorite items.", 0.8, 0.75, 0.65, true)
-		GameTooltip:AddLine("Click the star on any row to add or remove a favorite.", 0.6, 0.55, 0.45, true)
-		GameTooltip:Show()
-	end)
-	favBtn:SetScript("OnLeave", function(self)
-		self:SetActive(self.active)
-		if GameTooltip then GameTooltip:Hide() end
-	end)
-	self.favBtn = favBtn
+	-- v1.0.4: the Market Grid Favorites filter was removed; Favorites is its own top-level tab (FavoritesTab.lua).
 
 	-- Columns button: opens the show/hide + reorder menu (also opened by right-clicking any column header)
 	local colBtn = T.CreatePill(bar1, "Columns", 24, function(self)
@@ -1077,10 +1047,14 @@ local function EnsureSlot(self)
 end
 
 -- Left edge X (relative to hdr) of the gap at insertion slot s (0..nOthers).
+-- v1.0.4: ComputeTargets puts the column AFTER the gap at targetX, so the gap's left edge is that
+-- targetX minus the dragged width (v1.0.2/v1.0.3 returned the gap's RIGHT edge, so the gold slot and
+-- the settle animation aimed one dragged-column width too far right).
 local function GapX(D, s)
 	local n = D.nOthers
 	if n == 0 then return 0 end
-	if s < n then return D.others[s + 1].targetX end
+	if s < 0 then s = 0 elseif s > n then s = n end
+	if s < n then return D.others[s + 1].targetX - D.dragW end
 	local last = D.others[n]
 	return last.targetX + last.w
 end
@@ -1328,6 +1302,15 @@ function OV:DropColumnDrag()
 	D.phase = "settle"
 	D.settleT = 0
 	self.dragClickSuppress = true
+	-- settle from the exact cursor position (no easing lag) and re-evaluate the slot there
+	if D.grabDX and GetCursorPosition then
+		local tx = self:CursorXInHeader() - D.grabDX
+		local maxX = D.totalW - D.dragW
+		if tx < 0 then tx = 0 elseif tx > maxX then tx = maxX end
+		D.floatTargetX = tx
+		local s = SlotFor(D, tx + D.dragW / 2)
+		if s ~= D.slot then D.slot = s; ComputeTargets(D) end
+	end
 	local key = D.key
 	-- beforeKey = the visible column that should follow the dragged one (nil = end)
 	local beforeKey = (D.slot < D.nOthers) and D.others[D.slot + 1].key or nil
@@ -1647,15 +1630,8 @@ function OV:UpdateHeaderLabels()
 end
 
 function OV:UpdateFavButton()
-	local b = self.favBtn
-	if not b then return end
-	local n = NS.GetFavoriteCount()
-	b.text:SetText("Favorites (" .. n .. ")")
-	b:SetWidth(math.max(52, (b.text:GetStringWidth() or 60) + 20 + 8 + (b.umTab and 4 or 0)))
-	b:SetActive(NS.db.favOnly and true or false)
-	NS.PaintStar(b.star, NS.db.favOnly or n > 0, false)
-	if b.umTab and self.LayoutToolbar then self:LayoutToolbar() end
-	end
+	-- v1.0.4: no Favorites filter on the Market Grid any more (kept as a no-op for callers).
+end
 
 	function OV:Refresh()
 	if not self.frame then return end
@@ -1691,14 +1667,12 @@ function OV:RefreshRows()
 
 	local cat = NS.db.category or "all"
 	local q = self.searchText or ""
-	local favOnly = NS.db.favOnly and true or false
 	local out = {}
 	for i = 1, #src do
 		local it = src[i]
 		local okCat = (cat == "all") or (it.catId == cat)
 		local okQ = (q == "") or (it.nameLower and it.nameLower:find(q, 1, true) ~= nil)
-		local okFav = (not favOnly) or NS.IsFavorite(it.id)
-		if okCat and okQ and okFav then
+		if okCat and okQ then
 			out[#out + 1] = it
 		end
 	end
@@ -1722,14 +1696,7 @@ function OV:RefreshRows()
 	self:UpdateFavButton()
 
 	if self.emptyLbl then
-		if #out == 0 and favOnly then
-		if NS.GetFavoriteCount() == 0 then
-			self.emptyLbl:SetText("No favorites yet - click the star on any item to pin it here.")
-		else
-			self.emptyLbl:SetText("None of your favorites match the current search or category.")
-		end
-		self.emptyLbl:Show()
-		elseif #out == 0 then
+		if #out == 0 then
 		self.emptyLbl:SetText("No items match the current filters.")
 		self.emptyLbl:Show()
 		else
@@ -1826,18 +1793,14 @@ function OV:RenderVisibleRows()
 	end
 end
 
-	-- Any favorite toggle (row star, detail star, crafts tab) refreshes stars, the filter and its count.
+	-- Any favorite toggle (row star, detail star, crafts tab, Favorites tab) refreshes the row stars.
 	NS.RegisterFavoritesListener(function()
 	if not OV.frame then return end
-	if NS.db.favOnly then
-		OV:RefreshRows()
-	else
-		OV:UpdateFavButton()
-		for _, row in ipairs(OV.rows) do
+	-- v1.0.4: starring only repaints stars here; it never changes this tab's view, category or search.
+	for _, row in ipairs(OV.rows) do
 		if row.star and row:IsShown() then row.star:Update() end
-		end
-		OV:UpdateDetailStar()
 	end
+	OV:UpdateDetailStar()
 	end)
 
 -- Scrolls the Market Grid so the given item's row is visible (centered when possible).
@@ -1873,7 +1836,7 @@ function OV:ClearSearch()
 end
 
 -- v1.0.2: Bubble Chart click -> select the item in the Market Grid list and scroll to its row.
--- Current view / category / search / favorites filters are kept when the item is already listed;
+-- Current view / category / search filters are kept when the item is already listed;
 -- only filters that hide it are cleared (keeping the current sort order).
 function OV:SelectItemInList(it)
 	if not it then return false end
@@ -1891,7 +1854,6 @@ function OV:SelectItemInList(it)
 	if not row then
 		NS.db.subView = "all"
 		NS.db.category = "all"
-		NS.db.favOnly = false
 		self:ClearSearch()
 		self.selectedItem = it
 		self:Refresh()
@@ -1909,7 +1871,7 @@ end
 --   biggest                       -> All Markets, Gold/Day desc
 --   cheap / dear / selling        -> that filter
 --   bestCooldown (view "crafts")  -> Cooldowns & Crafts tab, that recipe
--- Category, search and Favorites-only filters are cleared so the item is always visible.
+-- Category and search filters are cleared so the item is always visible.
 function OV:JumpToTile(def, it)
 	if not def or not it then return false end
 	if def.view == "crafts" then
@@ -1923,7 +1885,6 @@ function OV:JumpToTile(def, it)
 	if view == "biggest" then view = "all" end -- Biggest Market lives in All Markets, sorted by Gold / Day
 	NS.db.subView = view
 	NS.db.category = "all"
-	NS.db.favOnly = false
 	if view == "cheap" or view == "dear" then
 		NS.db.sortKey = "impact"
 		NS.db.sortAsc = false
@@ -2056,7 +2017,7 @@ function OV:UpdateDetail()
 end
 
 -- ---------------------------------------------------------------------------
--- v1.0.2: professional toolbar. View tabs (incl. Favorites) as one connected strip on a
+-- v1.0.2: professional toolbar. View tabs as one connected strip on a
 -- bottom divider; category sub-tabs as low-profile connected tabs; utilities flush right.
 -- ---------------------------------------------------------------------------
 local function StyleTab(b, sub)
@@ -2130,12 +2091,6 @@ function OV:LayoutToolbar()
 			px = px + b:GetWidth()
 		end
 	end
-	local fb = self.favBtn
-	if fb then
-		fb:ClearAllPoints()
-		fb:SetPoint("LEFT", px, 0)
-		if fb.tabSep then fb.tabSep:Hide() end
-	end
 end
 
 function OV:StyleToolbarTabs()
@@ -2146,20 +2101,6 @@ function OV:StyleToolbarTabs()
 			b:SetHeight(26)
 			b:SetWidth((b.text:GetStringWidth() or 50) + 16)
 		end
-	end
-	local fb = self.favBtn
-	if fb then
-		-- keep the Favorites tooltip on hover after restyling
-		StyleTab(fb, false)
-		fb.umTip = function(self)
-			if not GameTooltip then return end
-			GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
-			GameTooltip:SetText("Favorites", 1, 0.82, 0.1)
-			GameTooltip:AddLine(NS.db.favOnly and "Showing only your favorite items. Click to show all." or "Show only your favorite items.", 0.8, 0.75, 0.65, true)
-			GameTooltip:AddLine("Click the star on any row to add or remove a favorite.", 0.6, 0.55, 0.45, true)
-			GameTooltip:Show()
-		end
-		fb:SetHeight(26)
 	end
 	for _, cat in ipairs(NS.CATEGORIES) do
 		local b = self.catButtons[cat.id]

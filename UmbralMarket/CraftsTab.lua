@@ -288,23 +288,10 @@ function CT:Create(parent)
 	countLbl:SetTextColor(unpack(C.textMuted))
 	self.countLbl = countLbl
 
-	-- v1.0.3: star Favorites (n) kind filter, uses the same favorites as the Market Grid
-	local favBtn = T.CreatePill(bar2, "Favorites (0)", 20, function()
-		NS.db.craftKind = (NS.db.craftKind == "favorites") and "all" or "favorites"
-		CT:Refresh()
-	end)
-	favBtn:SetPoint("LEFT", kx, 0)
-	local favStar = favBtn:CreateTexture(nil, "OVERLAY")
-	favStar:SetSize(12, 12)
-	favStar:SetPoint("LEFT", 7, 0)
-	favStar:SetTexture(NS.STAR_TEXTURE)
-	favBtn.star = favStar
-	favBtn.text:ClearAllPoints()
-	favBtn.text:SetPoint("LEFT", favStar, "RIGHT", 3, 0)
-	self.craftFavBtn = favBtn
+	-- v1.0.4: the crafts Favorites filter was removed; Favorites is its own top-level tab (FavoritesTab.lua).
 
 	summary:ClearAllPoints()
-	summary:SetPoint("LEFT", favBtn, "RIGHT", 12, 0)
+	summary:SetPoint("LEFT", kx + 10, 0)
 	summary:SetPoint("RIGHT", countLbl, "LEFT", -12, 0)
 
 	-- 3) Bottom detail pane
@@ -536,7 +523,8 @@ function CT:Create(parent)
 			CT.favDirty = true
 			return
 		end
-		if NS.db.craftKind == "favorites" then CT:Refresh(true) else CT:RenderVisibleRows() end
+		-- v1.0.4: starring only repaints stars; profession, type, Known/Not Known and search stay as left.
+		CT:RenderVisibleRows()
 		CT:UpdateDetailStar()
 	end)
 
@@ -691,10 +679,9 @@ function CT:Refresh(keepScroll)
 			if showKnown then okKnown = (k == true) else okKnown = (k == false) end
 		end
 		if okProf and okQ and okKnown then
-			local okFav = kind ~= "favorites" or (NS.IsFavorite and NS.IsFavorite(r.id)) or false
-			if okFav and r.isCD then
+			if r.isCD then
 				if kind ~= "crafts" then cds[#cds + 1] = r end
-			elseif okFav then
+			else
 				if kind ~= "cooldowns" then crafts[#crafts + 1] = r end
 			end
 		end
@@ -752,12 +739,24 @@ function CT:Refresh(keepScroll)
 	self:UpdateKnownButtons()
 
 	if #cds + #crafts == 0 then
-		if knownMode and NS.HasAnyScannedProf and not NS.HasAnyScannedProf() then
+		if knownMode and showKnown and prof ~= "all" and NS.ProfHasKnownRecipes and not NS.ProfHasKnownRecipes(prof)
+			and not (NS.PlayerHasProfession and NS.PlayerHasProfession(prof) == false) then
+			-- v1.0.4: this profession has not been scanned on this character yet
+			self.emptyLbl:SetText("Open your " .. prof .. " window once so UmbralMarket can scan your known recipes.")
+		elseif knownMode and showKnown and prof == "all" and NS.ProfHasKnownRecipes and (function()
+				for _, p in ipairs(self.profOrder or {}) do
+					if not NS.ProfHasKnownRecipes(p) and not (NS.PlayerHasProfession and NS.PlayerHasProfession(p) == false) then return true end
+				end
+				return false
+			end)() and not (function()
+				for _, p in ipairs(self.profOrder or {}) do if NS.ProfHasKnownRecipes(p) then return true end end
+				return false
+			end)() then
+			self.emptyLbl:SetText("Open a profession window once so UmbralMarket can scan your known recipes.")
+		elseif knownMode and NS.HasAnyScannedProf and not NS.HasAnyScannedProf() then
 			self.emptyLbl:SetText("Open a profession window once to detect Known recipes.")
 		elseif knownMode then
 			self.emptyLbl:SetText(showKnown and "No known recipes match the current filters." or "No not-known recipes match the current filters.")
-		elseif kind == "favorites" then
-			self.emptyLbl:SetText("No favorite recipes match the current filters. Click a star to add one.")
 		else
 			self.emptyLbl:SetText("No recipes match the current profession, type, or search.")
 		end
@@ -1251,11 +1250,10 @@ end
 function CT:UpdateKnownButtons()
 	local m = self:GetKnownMode()
 	local rows = self:GetAllRows() or {}
-	local nk, nn, nf = 0, 0, 0
+	local nk, nn = 0, 0
 	for _, r in ipairs(rows) do
 		local k = NS.IsCraftKnown and NS.IsCraftKnown(r)
 		if k == true then nk = nk + 1 elseif k == false then nn = nn + 1 end
-		if NS.IsFavorite and NS.IsFavorite(r.id) then nf = nf + 1 end
 	end
 	if self.knownBtn then
 		self.knownBtn.text:SetText("Known (" .. nk .. ")")
@@ -1266,13 +1264,6 @@ function CT:UpdateKnownButtons()
 		self.notKnownBtn.text:SetText("Not Known (" .. nn .. ")")
 		self.notKnownBtn:SetWidth(math.max(52, (self.notKnownBtn.text:GetStringWidth() or 40) + 20))
 		self.notKnownBtn:SetActive(m == "not_known")
-	end
-	if self.craftFavBtn then
-		local b = self.craftFavBtn
-		b.text:SetText("Favorites (" .. nf .. ")")
-		b:SetWidth(math.max(52, (b.text:GetStringWidth() or 40) + 20 + 14))
-		b:SetActive(NS.db.craftKind == "favorites")
-		if NS.PaintStar then NS.PaintStar(b.star, NS.db.craftKind == "favorites", false) end
 	end
 	if self.countLbl then
 		local base = self.countLbl:GetText() or ""
