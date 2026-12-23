@@ -1,1 +1,20 @@
--- placeholder
+## Interface: 16001
+## Title: |cfff3c95fUmbral|r Market
+## Notes: In-game WoW Forever Auction House market dashboard (US Roleplay PvP - Alliance): 7-day week-mark dips & spikes, bubble scatter chart, selling-out alerts, cooldown profits, and raid consumable calculator. Data by Umbral Market (umbralmarket.com/forever).
+## Author: Cody Harmon
+## Version: 1.0.0
+## IconTexture: Interface\Icons\INV_Misc_Coin_02
+## SavedVariables: UmbralMarketDB
+## X-Category: Auction & Economy
+## X-Website: https://umbralmarket.com/forever
+
+Core.lua
+Data\UmbralData.lua
+MarketEngine.lua
+Theme.lua
+Sparkline.lua
+OverviewTab.lua
+BubbleTab.lua
+RaidTab.lua
+UI.lua
+Minimap.lua
