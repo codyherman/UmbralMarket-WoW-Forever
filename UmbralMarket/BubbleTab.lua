@@ -148,8 +148,10 @@ function BB:Create(parent)
 			GameTooltip:Hide()
 			BB:ApplyBubbleState(self)
 		end)
-		b:SetScript("OnClick", function(self)
+		b:SetScript("OnClick", function(self, button)
 			if not self.data then return end
+			-- v1.0.3: Shift-click links the bubble's item to chat / AH / TSM
+			if NS.HandleShiftClick(self.data.id, self.data.name, button) then return end
 			local OV = NS.OverviewTab
 			if OV.SameItem and OV.SameItem(OV.selectedItem, self.data) then
 				-- clicking the already-selected bubble again deselects it

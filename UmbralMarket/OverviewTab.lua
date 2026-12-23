@@ -211,7 +211,10 @@ function OV:Create(parent)
 		card:SetScript("OnLeave", function(self)
 			OV:ApplyTileBorder(self)
 		end)
-		card:SetScript("OnClick", function(self)
+		card:SetScript("OnClick", function(self, button)
+			-- v1.0.3: Shift-click links the card's item to chat / AH / TSM instead of jumping
+			local it = self.item
+			if it and NS.HandleShiftClick(it.id, it.name, button) then return end
 			-- Jump straight to the card's item, clearing any filters that would hide it.
 			OV:JumpToTile(self.def, self.item)
 		end)
@@ -228,18 +231,20 @@ function OV:Create(parent)
 	self.subButtons = {}
 	local px = 0
 	for _, sv in ipairs(SUB_VIEWS) do
+		local viewId = sv.id -- captured per tab; never reassign the loop variable (v1.0.3 Cheap Today fix)
 		local b = T.CreatePill(bar1, sv.label, 24, function()
-			if NS.db.subView == sv.id and sv.id ~= "all" then
-				sv = SUB_VIEWS[1] -- clicking the active view pill again returns to All Markets
+			local target = viewId
+			if NS.db.subView == viewId and viewId ~= "all" then
+				target = "all" -- clicking the active view tab again returns to All Markets
 			end
-			NS.db.subView = sv.id
-			if sv.id == "cheap" or sv.id == "dear" then
+			NS.db.subView = target
+			if target == "cheap" or target == "dear" then
 				NS.db.sortKey = "impact"
 				NS.db.sortAsc = false
-			elseif sv.id == "selling" then
+			elseif target == "selling" then
 				NS.db.sortKey = "hoursLeft"
 				NS.db.sortAsc = true
-			elseif sv.id == "cooldowns" then
+			elseif target == "cooldowns" then
 				NS.db.sortKey = "profit"
 				NS.db.sortAsc = false
 			else
@@ -399,16 +404,27 @@ function OV:Create(parent)
 	iconBtn:SetScript("OnMouseUp", function(_, button)
 		local it = DetailItem()
 		if not it or button ~= "LeftButton" then return end
-		if IsShiftKeyDown and IsShiftKeyDown() and HandleModifiedItemClick then
-			pcall(HandleModifiedItemClick, ItemLink(it))
-		end
+		NS.HandleShiftClick(it.id, it.name, button)
 	end)
+
 
 	self.detTitle = detail:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
 	self.detTitle:SetPoint("TOPLEFT", self.detIcon, "TOPRIGHT", 10, 2)
 	self.detTitle:SetWidth(360)
 	self.detTitle:SetJustifyH("LEFT")
 	self.detTitle:SetWordWrap(false)
+
+	-- v1.0.3: Shift-click the detail title links the item too (plain click still clears selection)
+	local titleBtn = CreateFrame("Button", nil, detail)
+	titleBtn:SetPoint("TOPLEFT", self.detTitle, "TOPLEFT", 0, 2)
+	titleBtn:SetPoint("BOTTOMLEFT", self.detTitle, "BOTTOMLEFT", 0, -2)
+	titleBtn:SetWidth(40)
+	titleBtn:SetScript("OnClick", function(self, button)
+		local it = DetailItem()
+		if it and NS.HandleShiftClick(it.id, it.name, button) then return end
+		OV:ClearSelection()
+	end)
+	self.detTitleBtn = titleBtn
 
 	self.detStar = CreateStarButton(detail, 18, function()
 		local it = OV.selectedItem
@@ -806,8 +822,9 @@ function OV:EnsureRowPool(count)
 			GameTooltip:Hide()
 			OV:ApplyRowBg(self, self.rowIndex)
 		end)
-		row:SetScript("OnClick", function(self)
+		row:SetScript("OnClick", function(self, button)
 			if self.data then
+				if NS.HandleShiftClick(self.data.id, self.data.name, button) then return end
 				OV:ToggleItem(self.data)
 			end
 		end)
@@ -1981,6 +1998,7 @@ function OV:UpdateDetailStar()
 		tw = math.min(tw, (self.detTitle:GetWidth() or 360) - 2)
 		star:ClearAllPoints()
 		star:SetPoint("LEFT", self.detTitle, "LEFT", tw + 8, 0)
+		if self.detTitleBtn then self.detTitleBtn:SetWidth(math.max(10, tw)) end
 	end
 	end
 

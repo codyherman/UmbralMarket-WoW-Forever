@@ -461,9 +461,19 @@ function NS.Print(msg)
 end
 
 -- ---------------------------------------------------------------------------
--- v1.0.2: Known recipes per character (Cooldowns & Crafts "Known / Not Known" filter).
--- UmbralMarketDB.knownCrafts[charKey] = { scannedProfs = { [prof] = true }, profs = { [prof] = { ids = {}, names = {} } } }
--- Each profession's entry is rebuilt from the open profession window, so unlearned recipes drop out again.
+-- v1.0.3: Known recipes per character (Cooldowns & Crafts "Known / Not Known" toggle).
+-- UmbralMarketDB.knownCrafts[charKey] = {
+--   scannedProfs = { [prof] = true }, profs = { [prof] = { ids = {}, names = {} } },
+--   spells = { [recipeSpellId] = true|false }, noProf = { [prof] = true } }
+--
+-- WoW Forever (Interface 16001) uses the modern profession window (C_TradeSkillUI), the same API
+-- AlchemyStocks / CraftProfit use there, and the Classic GetNumTradeSkills() API may be missing or empty.
+-- Sources, in order:
+--   1. IsPlayerSpell / IsSpellKnown on each recipe's spell id (works at login, no window needed).
+--   2. C_TradeSkillUI recipe list (learned flag) when a profession window is open.
+--   3. Classic GetNumTradeSkills / GetNumCrafts windows (fallback).
+--   4. GetProfessions(): a profession the character does not have means its recipes are Not Known.
+-- A profession's saved window list is only replaced when the scan actually found recipes.
 -- ---------------------------------------------------------------------------
 local function CharKey()
 	local n = (UnitName and UnitName("player")) or "Player"
@@ -488,6 +498,8 @@ local function KnownStore(create)
 	end
 	if type(st.scannedProfs) ~= "table" then st.scannedProfs = {} end
 	if type(st.profs) ~= "table" then st.profs = {} end
+	if type(st.spells) ~= "table" then st.spells = {} end
+	if type(st.noProf) ~= "table" then st.noProf = {} end
 	return st
 end
 NS.GetKnownStore = KnownStore
@@ -496,16 +508,169 @@ local function ItemIDFromLink(link)
 	if type(link) ~= "string" then return nil end
 	return tonumber(link:match("item:(%d+)"))
 end
+local function SpellIDFromLink(link)
+	if type(link) ~= "string" then return nil end
+	return tonumber(link:match("enchant:(%d+)")) or tonumber(link:match("spell:(%d+)"))
+end
 
-local function StoreProf(prof, ids, names)
+-- "Transmute: Arcanite" -> "arcanite"; strips recipe prefixes so names compare across sources.
+local function NormName(s)
+	if type(s) ~= "string" then return nil end
+	s = s:lower():gsub("^%s+", ""):gsub("%s+$", "")
+	s = s:gsub("^transmute:%s*", "")
+	return s
+end
+
+local function AddName(names, s)
+	if type(s) ~= "string" or s == "" then return end
+	names[s:lower()] = true
+	local n = NormName(s)
+	if n and n ~= "" then names["~" .. n] = true end
+end
+
+local function RecipeList()
+	local raw = UmbralMarketData
+	if type(raw) == "table" and type(raw.recipes) == "table" then return raw.recipes end
+	return nil
+end
+
+local function StoreProf(prof, ids, names, spells, found)
 	local st = KnownStore(true)
 	if not st or not prof or prof == "" then return false end
+	if not found or found <= 0 then return false end -- never wipe a saved list with an empty scan
 	st.profs[prof] = { ids = ids, names = names }
 	st.scannedProfs[prof] = true
+	st.noProf[prof] = nil
+	if spells then
+		for id, v in pairs(spells) do st.spells[id] = v end
+	end
 	return true
 end
 
--- Reads the open trade-skill window (Alchemy, Tailoring, ...).
+-- 1) Spellbook checks: IsPlayerSpell / IsSpellKnown on the recipe spell id.
+local function SpellKnown(spell)
+	if not spell then return nil end
+	local answered = false
+	for _, fn in ipairs({ IsPlayerSpell, IsSpellKnown }) do
+		if type(fn) == "function" then
+			local ok, v = pcall(fn, spell)
+			if ok and v ~= nil then
+				answered = true
+				if v then return true end
+			end
+		end
+	end
+	if C_SpellBook and type(C_SpellBook.IsSpellKnown) == "function" then
+		local ok, v = pcall(C_SpellBook.IsSpellKnown, spell)
+		if ok and v ~= nil then
+			answered = true
+			if v then return true end
+		end
+	end
+	if not answered then return nil end
+	return false
+end
+
+-- Professions the character has, from GetProfessions / GetProfessionInfo. nil if unknown.
+function NS.GetPlayerProfessions()
+	if type(GetProfessions) ~= "function" or type(GetProfessionInfo) ~= "function" then return nil end
+	local ok, a, b, c, d, e, f = pcall(GetProfessions)
+	if not ok then return nil end
+	local set, any = {}, false
+	for _, idx in ipairs({ a or false, b or false, c or false, d or false, e or false, f or false }) do
+		if idx then
+			local ok2, name = pcall(GetProfessionInfo, idx)
+			if ok2 and type(name) == "string" and name ~= "" then set[name] = true; any = true end
+		end
+	end
+	if not any then return nil end
+	return set
+end
+
+function NS.ScanKnownSpells()
+	local list = RecipeList()
+	if not list then return false end
+	local st = KnownStore(true)
+	if not st then return false end
+	local changed = false
+	local profs = NS.GetPlayerProfessions()
+	local spellApi = (type(IsPlayerSpell) == "function") or (type(IsSpellKnown) == "function")
+		or (C_SpellBook and type(C_SpellBook.IsSpellKnown) == "function") or false
+	for _, rec in ipairs(list) do
+		local prof = (rec.prof and rec.prof ~= "") and rec.prof or "Other"
+		if profs and not profs[prof] then
+			if not st.noProf[prof] then st.noProf[prof] = true; changed = true end
+		elseif profs and profs[prof] and st.noProf[prof] then
+			st.noProf[prof] = nil; changed = true
+		end
+		if spellApi and rec.id then
+			local k = SpellKnown(rec.id)
+			if k ~= nil and st.spells[rec.id] ~= k then
+				st.spells[rec.id] = k
+				changed = true
+			end
+			if k ~= nil and profs and profs[prof] and not st.scannedProfs[prof] then
+				st.scannedProfs[prof] = true
+				changed = true
+			end
+		end
+	end
+	return changed
+end
+
+-- 2) Modern profession window (WoW Forever / retail-style C_TradeSkillUI).
+function NS.ScanTradeSkillUI()
+	local T = C_TradeSkillUI
+	if type(T) ~= "table" or type(T.GetAllRecipeIDs) ~= "function" or type(T.GetRecipeInfo) ~= "function" then return false end
+	if T.IsTradeSkillLinked then local ok, v = pcall(T.IsTradeSkillLinked); if ok and v then return false end end
+	if T.IsTradeSkillGuild then local ok, v = pcall(T.IsTradeSkillGuild); if ok and v then return false end end
+	if T.IsNPCCrafting then local ok, v = pcall(T.IsNPCCrafting); if ok and v then return false end end
+	local ok, ids = pcall(T.GetAllRecipeIDs)
+	if not ok or type(ids) ~= "table" or #ids == 0 then return false end
+	local prof
+	if type(T.GetBaseProfessionInfo) == "function" then
+		local okP, info = pcall(T.GetBaseProfessionInfo)
+		if okP and type(info) == "table" then
+			prof = info.parentProfessionName or info.professionName
+		end
+	end
+	if (type(prof) ~= "string" or prof == "") and type(T.GetChildProfessionInfo) == "function" then
+		local okP, info = pcall(T.GetChildProfessionInfo)
+		if okP and type(info) == "table" then prof = info.parentProfessionName or info.professionName end
+	end
+	local bySpell = {}
+	for _, rec in ipairs(RecipeList() or {}) do bySpell[rec.id] = (rec.prof and rec.prof ~= "") and rec.prof or "Other" end
+	local ids_, names, spells = {}, {}, {}
+	local found, hits = 0, 0
+	local profVotes = {}
+	for _, id in ipairs(ids) do
+		local ok2, info = pcall(T.GetRecipeInfo, id)
+		if ok2 and type(info) == "table" then
+			if bySpell[id] then hits = hits + 1; profVotes[bySpell[id]] = (profVotes[bySpell[id]] or 0) + 1 end
+			if info.learned ~= false then
+				found = found + 1
+				spells[id] = true
+				AddName(names, info.name)
+				if type(T.GetRecipeItemLink) == "function" then
+					local okL, link = pcall(T.GetRecipeItemLink, id)
+					local iid = okL and ItemIDFromLink(link) or nil
+					if iid then ids_[iid] = true end
+				end
+			else
+				spells[id] = false
+			end
+		end
+	end
+	if type(prof) ~= "string" or prof == "" then
+		local best, bn = nil, 0
+		for p, n in pairs(profVotes) do if n > bn then best, bn = p, n end end
+		prof = best
+	end
+	if type(prof) ~= "string" or prof == "" then return false end
+	return StoreProf(prof, ids_, names, spells, math.max(found, hits))
+end
+
+-- 3a) Classic trade-skill window (Alchemy, Tailoring, ...).
 function NS.ScanTradeSkills()
 	if type(GetNumTradeSkills) ~= "function" or type(GetTradeSkillInfo) ~= "function" then return false end
 	local okN, n = pcall(GetNumTradeSkills)
@@ -516,22 +681,29 @@ function NS.ScanTradeSkills()
 		if ok then prof = line end
 	end
 	if type(prof) ~= "string" or prof == "" or prof == "UNKNOWN" then return false end
-	local ids, names = {}, {}
+	local ids, names, spells = {}, {}, {}
+	local found = 0
 	for i = 1, n do
 		local ok, skillName, skillType = pcall(GetTradeSkillInfo, i)
 		if ok and skillType and skillType ~= "header" then
-			if type(skillName) == "string" and skillName ~= "" then names[skillName:lower()] = true end
+			found = found + 1
+			AddName(names, skillName)
 			if type(GetTradeSkillItemLink) == "function" then
 				local okL, link = pcall(GetTradeSkillItemLink, i)
 				local id = okL and ItemIDFromLink(link) or nil
 				if id then ids[id] = true end
 			end
+			if type(GetTradeSkillRecipeLink) == "function" then
+				local okL, link = pcall(GetTradeSkillRecipeLink, i)
+				local sid = okL and SpellIDFromLink(link) or nil
+				if sid then spells[sid] = true end
+			end
 		end
 	end
-	return StoreProf(prof, ids, names)
+	return StoreProf(prof, ids, names, spells, found)
 end
 
--- Reads the open Craft window (Classic Enchanting uses the Craft API).
+-- 3b) Classic Craft window (Classic Enchanting uses the Craft API).
 function NS.ScanCrafts()
 	if type(GetNumCrafts) ~= "function" or type(GetCraftInfo) ~= "function" then return false end
 	local okN, n = pcall(GetNumCrafts)
@@ -543,10 +715,12 @@ function NS.ScanCrafts()
 	end
 	if type(prof) ~= "string" or prof == "" or prof == "UNKNOWN" then return false end
 	local ids, names = {}, {}
+	local found = 0
 	for i = 1, n do
 		local ok, craftName, _, craftType = pcall(GetCraftInfo, i)
 		if ok and craftType and craftType ~= "header" then
-			if type(craftName) == "string" and craftName ~= "" then names[craftName:lower()] = true end
+			found = found + 1
+			AddName(names, craftName)
 			if type(GetCraftItemLink) == "function" then
 				local okL, link = pcall(GetCraftItemLink, i)
 				local id = okL and ItemIDFromLink(link) or nil
@@ -554,7 +728,17 @@ function NS.ScanCrafts()
 			end
 		end
 	end
-	return StoreProf(prof, ids, names)
+	return StoreProf(prof, ids, names, nil, found)
+end
+
+-- Runs every available scan. Returns true if anything changed.
+function NS.ScanAllKnown()
+	if not NS.db then return false end
+	local a = NS.ScanKnownSpells()
+	local b = NS.ScanTradeSkillUI()
+	local c = NS.ScanTradeSkills()
+	local d = NS.ScanCrafts()
+	return (a or b or c or d) and true or false
 end
 
 local function ProfEntry(prof)
@@ -565,6 +749,8 @@ local function ProfEntry(prof)
 end
 
 function NS.IsProfScanned(prof)
+	local st = KnownStore(false)
+	if st and prof and st.noProf[prof] then return true end
 	return ProfEntry(prof) ~= nil
 end
 
@@ -572,22 +758,32 @@ function NS.HasAnyScannedProf()
 	local st = KnownStore(false)
 	if not st then return false end
 	for _, v in pairs(st.scannedProfs) do if v then return true end end
+	for _, v in pairs(st.noProf) do if v then return true end end
+	for _, v in pairs(st.spells) do if v ~= nil then return true end end
 	return false
 end
 
--- true = known, false = not known, nil = that profession has not been scanned on this character yet.
--- row: a Cooldowns & Crafts row (id = product itemID, name = recipe name, prodName = product name).
+-- true = known, false = not known, nil = unknown (profession not scanned on this character yet).
+-- row: a Cooldowns & Crafts row (id = product itemID, recipeId = recipe spell id, name, prodName, prof).
 function NS.IsCraftKnown(row)
 	if not row then return nil end
 	local prof = (row.prof and row.prof ~= "") and row.prof or "Other"
+	local st = KnownStore(false)
+	if st and row.recipeId and st.spells[row.recipeId] == true then return true end
 	local e = ProfEntry(prof)
-	if not e then return nil end
-	local ids, names = e.ids or {}, e.names or {}
-	if row.id and ids[row.id] then return true end
-	if row.recipeId and ids[row.recipeId] then return true end
-	if row.name and names[row.name:lower()] then return true end
-	if row.prodName and names[row.prodName:lower()] then return true end
-	return false
+	if e then
+		local ids, names = e.ids or {}, e.names or {}
+		if row.id and ids[row.id] then return true end
+		if row.recipeId and ids[row.recipeId] then return true end
+		if row.name and names[row.name:lower()] then return true end
+		if row.prodName and names[row.prodName:lower()] then return true end
+		if row.name and names["~" .. (NormName(row.name) or "")] then return true end
+		if row.prodName and names["~" .. (NormName(row.prodName) or "")] then return true end
+	end
+	if st and row.recipeId and st.spells[row.recipeId] == false then return false end
+	if st and st.noProf[prof] then return false end
+	if e then return false end
+	return nil
 end
 
 local function AfterKnownScan(changed)
@@ -597,20 +793,152 @@ local function AfterKnownScan(changed)
 		CT:Refresh(true)
 	end
 end
+NS.AfterKnownScan = AfterKnownScan
+
+-- Scan now and again after "delay" seconds (profession data can arrive a moment after the event).
+function NS.ScheduleKnownScan(delay)
+	AfterKnownScan(NS.ScanAllKnown())
+	if delay and C_Timer and type(C_Timer.After) == "function" then
+		C_Timer.After(delay, function() AfterKnownScan(NS.ScanAllKnown()) end)
+	end
+end
+
+-- ---------------------------------------------------------------------------
+-- v1.0.3: Shift-click an item anywhere in UmbralMarket to put it into chat, the Blizzard
+-- Auction House search box, or a focused search box from TSM / Auctionator / bag search.
+-- Every WoW global is checked before use, so nothing errors if it is missing.
+-- ---------------------------------------------------------------------------
+local function DataItemName(itemId)
+	local raw = UmbralMarketData
+	if type(raw) ~= "table" or not itemId then return nil end
+	local it = type(raw.items) == "table" and raw.items[itemId] or nil
+	if type(it) == "table" and it.name then return it.name end
+	local rc = type(raw.raidCost) == "table" and raw.raidCost.items or nil
+	it = type(rc) == "table" and rc[itemId] or nil
+	if type(it) == "table" and it.name then return it.name end
+	return nil
+end
+
+local function IsVisible(f)
+	if not f then return false end
+	if f.IsVisible then return f:IsVisible() and true or false end
+	if f.IsShown then return f:IsShown() and true or false end
+	return false
+end
+
+local function EditText(eb)
+	if eb and eb.GetText then
+		local ok, t = pcall(eb.GetText, eb)
+		if ok then return t or "" end
+	end
+	return ""
+end
+
+-- Puts the plain item name into an edit box (replacing its contents) and focuses it.
+local function PutName(eb, name)
+	if not eb or not name then return false end
+	if eb.SetText then pcall(eb.SetText, eb, name) end
+	if eb.SetFocus then pcall(eb.SetFocus, eb) end
+	if eb.HighlightText then pcall(eb.HighlightText, eb) end
+	return EditText(eb) == name
+end
+
+-- Returns "chat", "browse", "focus", "ah", "modified" or nil (where the item went).
+function NS.LinkItem(selfOrId, idOrName, maybeName)
+	local itemId, fallbackName = selfOrId, idOrName
+	if selfOrId == NS then itemId, fallbackName = idOrName, maybeName end
+	if not itemId and not fallbackName then return nil end
+
+	local itemName, itemLink
+	if itemId and type(GetItemInfo) == "function" then
+		local ok, n, l = pcall(GetItemInfo, itemId)
+		if ok then itemName, itemLink = n, l end
+	end
+	local name = itemName or fallbackName or DataItemName(itemId)
+	if type(itemLink) ~= "string" or itemLink == "" then itemLink = nil end
+	if not name and not itemLink then return nil end
+	local linkOrName = itemLink or name
+
+	-- a) chat edit box open: insert the link (or the name)
+	if type(ChatEdit_GetActiveWindow) == "function" and type(ChatEdit_InsertLink) == "function" then
+		local ok, eb = pcall(ChatEdit_GetActiveWindow)
+		if ok and eb then
+			pcall(ChatEdit_InsertLink, linkOrName)
+			return "chat"
+		end
+	end
+
+	-- b) a focused edit box (TSM / Auctionator / bag search, or BrowseName itself)
+	local focus
+	if type(GetCurrentKeyBoardFocus) == "function" then
+		local ok, f = pcall(GetCurrentKeyBoardFocus)
+		if ok then focus = f end
+	end
+	if focus and IsVisible(focus) and type(focus.Insert) == "function" then
+		if BrowseName and focus == BrowseName then
+			if name then PutName(BrowseName, name) end
+			return "browse"
+		end
+		local before = EditText(focus)
+		if itemLink and type(ChatEdit_InsertLink) == "function" then
+			-- TSM / Auctionator hook ChatEdit_InsertLink to fill their active search box
+			pcall(ChatEdit_InsertLink, itemLink)
+			if EditText(focus) ~= before then return "focus" end
+		end
+		if name then
+			if focus.SetText then pcall(focus.SetText, focus, name) else pcall(focus.Insert, focus, name) end
+			return "focus"
+		end
+	end
+
+	-- c) Blizzard Auction House browse tab open: fill BrowseName with the plain name
+	if BrowseName and AuctionFrameBrowse and IsVisible(AuctionFrameBrowse) then
+		if itemLink and type(HandleModifiedItemClick) == "function" then
+			pcall(HandleModifiedItemClick, itemLink)
+		end
+		if name and EditText(BrowseName) ~= name then PutName(BrowseName, name)
+		elseif BrowseName.SetFocus then pcall(BrowseName.SetFocus, BrowseName) end
+		return "ah"
+	end
+
+	-- d) fallback: Blizzard's modified-click handling, else chat
+	if itemLink and type(HandleModifiedItemClick) == "function" then
+		local ok, handled = pcall(HandleModifiedItemClick, itemLink)
+		if ok and handled then return "modified" end
+	end
+	if type(ChatEdit_InsertLink) == "function" then
+		local ok, handled = pcall(ChatEdit_InsertLink, linkOrName)
+		if ok and handled then return "chat" end
+	end
+	return nil
+end
+
+-- True if Shift is held on a left click; performs the link and returns true so the caller
+-- can skip its normal click behavior (select / navigate).
+function NS.HandleShiftClick(itemId, name, button)
+	if not itemId then return false end
+	if button ~= nil and button ~= "LeftButton" then return false end
+	if type(IsShiftKeyDown) ~= "function" or not IsShiftKeyDown() then return false end
+	NS.LinkItem(itemId, name)
+	return true
+end
 
 if CreateFrame then
 	local boot = CreateFrame("Frame")
 	boot:RegisterEvent("ADDON_LOADED")
 	boot:RegisterEvent("PLAYER_LOGIN")
-	for _, ev in ipairs({ "TRADE_SKILL_SHOW", "TRADE_SKILL_UPDATE", "CRAFT_SHOW", "CRAFT_UPDATE" }) do
+	for _, ev in ipairs({ "TRADE_SKILL_SHOW", "TRADE_SKILL_UPDATE", "TRADE_SKILL_LIST_UPDATE", "CRAFT_SHOW", "CRAFT_UPDATE",
+		"PLAYER_ENTERING_WORLD", "SPELLS_CHANGED", "SKILL_LINES_CHANGED", "NEW_RECIPE_LEARNED", "LEARNED_SPELL_IN_TAB" }) do
 		pcall(boot.RegisterEvent, boot, ev)
 	end
 	boot:SetScript("OnEvent", function(_, event, arg1)
-		if event == "TRADE_SKILL_SHOW" or event == "TRADE_SKILL_UPDATE" then
-			if NS.db then AfterKnownScan(NS.ScanTradeSkills()) end
+		if event == "TRADE_SKILL_SHOW" or event == "CRAFT_SHOW" then
+			if NS.db then NS.ScheduleKnownScan(0.25) end
 			return
-		elseif event == "CRAFT_SHOW" or event == "CRAFT_UPDATE" then
-			if NS.db then AfterKnownScan(NS.ScanCrafts()) end
+		elseif event == "TRADE_SKILL_UPDATE" or event == "TRADE_SKILL_LIST_UPDATE" or event == "CRAFT_UPDATE"
+			or event == "PLAYER_ENTERING_WORLD" or event == "SPELLS_CHANGED" or event == "SKILL_LINES_CHANGED"
+			or event == "NEW_RECIPE_LEARNED" or event == "LEARNED_SPELL_IN_TAB" then
+			if NS.db then NS.ScheduleKnownScan(event == "PLAYER_ENTERING_WORLD" and 1.0 or nil) end
 			return
 		end
 		if event == "ADDON_LOADED" and arg1 == ADDON_NAME then
@@ -628,6 +956,7 @@ if CreateFrame then
 				NS.Engine:Build()
 			end
 		elseif event == "PLAYER_LOGIN" then
+			if NS.db then NS.ScheduleKnownScan(1.0) end
 			if NS.Minimap and NS.Minimap.Init then
 				NS.Minimap:Init()
 			end

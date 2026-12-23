@@ -131,11 +131,8 @@ local function ShowItemTooltip(owner, id, link, anchor)
 	if ok then GameTooltip:Show() else GameTooltip:Hide() end
 end
 
-local function ShiftClickLink(id, link, button)
-	if button ~= "LeftButton" or not id then return end
-	if IsShiftKeyDown and IsShiftKeyDown() and HandleModifiedItemClick then
-		pcall(HandleModifiedItemClick, ItemLink(id, link))
-	end
+local function ShiftClickLink(id, link, button, name)
+	NS.HandleShiftClick(id, name, button)
 end
 
 -- All recipe rows (cooldowns + crafts), with derived margin / craft quantity.
@@ -222,10 +219,7 @@ function CT:Create(parent)
 	searchBox:SetPoint("RIGHT", 0, 0)
 	self.searchBox = searchBox
 
-	local countLbl = bar1:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-	countLbl:SetPoint("RIGHT", searchBox, "LEFT", -10, 0)
-	countLbl:SetTextColor(unpack(C.textMuted))
-	self.countLbl = countLbl
+	-- v1.0.3: recipe count lives on row 2 (right side) so row 1 is profession tabs + search only
 
 	-- 2) Summary strip
 	local bar2 = CreateFrame("Frame", nil, f)
@@ -254,27 +248,29 @@ function CT:Create(parent)
 	summary:SetTextColor(unpack(C.textDim))
 	self.summary = summary
 
-	-- v1.0.2: Known / Not Known toggles (right side of the summary strip)
+	-- v1.0.3 row 2 right side: recipe count, then exclusive Known | Not Known segmented control
 	local notKnownBtn = T.CreatePill(bar2, "Not Known", 20, function()
-		CT:ToggleKnownFilter("notknown")
+		CT:SetKnownMode("not_known")
 	end)
 	notKnownBtn:SetPoint("RIGHT", bar2, "RIGHT", 0, 0)
 	local knownBtn = T.CreatePill(bar2, "Known", 20, function()
-		CT:ToggleKnownFilter("known")
+		CT:SetKnownMode("known")
 	end)
-	knownBtn:SetPoint("RIGHT", notKnownBtn, "LEFT", -4, 0)
+	knownBtn:SetPoint("RIGHT", notKnownBtn, "LEFT", -1, 0)
 	local function KnownTip(self, which)
 		if not GameTooltip then return end
 		GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
 		if which == "known" then
 			GameTooltip:SetText("Known", 0.953, 0.788, 0.373)
-			GameTooltip:AddLine("Show recipes this character has learned.", 0.92, 0.89, 0.82, true)
+			GameTooltip:AddLine("Show only recipes this character has learned.", 0.92, 0.89, 0.82, true)
 		else
 			GameTooltip:SetText("Not Known", 0.953, 0.788, 0.373)
-			GameTooltip:AddLine("Show recipes this character has not learned.", 0.92, 0.89, 0.82, true)
+			GameTooltip:AddLine("Show only recipes this character has not learned.", 0.92, 0.89, 0.82, true)
 		end
-		GameTooltip:AddLine("Both on = all recipes. Turning the last one off turns both back on.", 0.6, 0.55, 0.45, true)
-		GameTooltip:AddLine("Learned recipes are detected when you open a profession window.", 0.6, 0.55, 0.45, true)
+		GameTooltip:AddLine("Pick one or the other. Click the active one again to show all recipes.", 0.6, 0.55, 0.45, true)
+		if NS.HasAnyScannedProf and not NS.HasAnyScannedProf() then
+			GameTooltip:AddLine("Learned recipes are detected automatically; open a profession window once if none show up.", 0.6, 0.55, 0.45, true)
+		end
 		GameTooltip:Show()
 	end
 	for _, b in ipairs({ knownBtn, notKnownBtn }) do
@@ -285,8 +281,31 @@ function CT:Create(parent)
 			if GameTooltip then GameTooltip:Hide() end
 		end)
 	end
-	summary:SetPoint("RIGHT", knownBtn, "LEFT", -10, 0)
 	self.knownBtn, self.notKnownBtn = knownBtn, notKnownBtn
+
+	local countLbl = bar2:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+	countLbl:SetPoint("RIGHT", knownBtn, "LEFT", -12, 0)
+	countLbl:SetTextColor(unpack(C.textMuted))
+	self.countLbl = countLbl
+
+	-- v1.0.3: star Favorites (n) kind filter, uses the same favorites as the Market Grid
+	local favBtn = T.CreatePill(bar2, "Favorites (0)", 20, function()
+		NS.db.craftKind = (NS.db.craftKind == "favorites") and "all" or "favorites"
+		CT:Refresh()
+	end)
+	favBtn:SetPoint("LEFT", kx, 0)
+	local favStar = favBtn:CreateTexture(nil, "OVERLAY")
+	favStar:SetSize(12, 12)
+	favStar:SetPoint("LEFT", 7, 0)
+	favStar:SetTexture(NS.STAR_TEXTURE)
+	favBtn.star = favStar
+	favBtn.text:ClearAllPoints()
+	favBtn.text:SetPoint("LEFT", favStar, "RIGHT", 3, 0)
+	self.craftFavBtn = favBtn
+
+	summary:ClearAllPoints()
+	summary:SetPoint("LEFT", favBtn, "RIGHT", 12, 0)
+	summary:SetPoint("RIGHT", countLbl, "LEFT", -12, 0)
 
 	-- 3) Bottom detail pane
 	local detail = T.CreateFrame("Frame", nil, f)
@@ -309,14 +328,27 @@ function CT:Create(parent)
 	iconBtn:SetScript("OnLeave", function() if GameTooltip then GameTooltip:Hide() end end)
 	iconBtn:SetScript("OnMouseUp", function(_, button)
 		local it = CT.selected
-		if it then ShiftClickLink(it.id, nil, button) end
+		if it then ShiftClickLink(it.id, nil, button, it.prodName or it.name) end
 	end)
+
 
 	self.detTitle = detail:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
 	self.detTitle:SetPoint("TOPLEFT", self.detIcon, "TOPRIGHT", 10, 2)
 	self.detTitle:SetWidth(380)
 	self.detTitle:SetJustifyH("LEFT")
 	self.detTitle:SetWordWrap(false)
+
+	-- v1.0.3: Shift-click the detail title links the crafted item (plain click still clears selection)
+	local titleBtn = CreateFrame("Button", nil, detail)
+	titleBtn:SetPoint("TOPLEFT", self.detTitle, "TOPLEFT", 0, 2)
+	titleBtn:SetPoint("BOTTOMLEFT", self.detTitle, "BOTTOMLEFT", 0, -2)
+	titleBtn:SetWidth(40)
+	titleBtn:SetScript("OnClick", function(self, button)
+		local it = CT.selected
+		if it and NS.HandleShiftClick(it.id, it.prodName or it.name, button) then return end
+		CT:ClearSelection()
+	end)
+	self.detTitleBtn = titleBtn
 
 	self.detStar = NS.OverviewTab.CreateStarButton(detail, 18, function()
 		local it = CT.selected
@@ -386,7 +418,7 @@ function CT:Create(parent)
 		end)
 		mb:SetScript("OnLeave", function() if GameTooltip then GameTooltip:Hide() end end)
 		mb:SetScript("OnClick", function(self, button)
-			if self.mat then ShiftClickLink(self.mat.id, nil, button) end
+			if self.mat then ShiftClickLink(self.mat.id, nil, button, self.mat.name) end
 		end)
 		if mb.RegisterForClicks then mb:RegisterForClicks("LeftButtonUp", "RightButtonUp") end
 		mb:Hide()
@@ -504,7 +536,7 @@ function CT:Create(parent)
 			CT.favDirty = true
 			return
 		end
-		CT:RenderVisibleRows()
+		if NS.db.craftKind == "favorites" then CT:Refresh(true) else CT:RenderVisibleRows() end
 		CT:UpdateDetailStar()
 	end)
 
@@ -618,6 +650,12 @@ function CT:Refresh(keepScroll)
 	self:LayoutMats()
 	local E = NS.Engine
 	if not E.ready then return end
+	-- v1.0.3: pick up learned recipes whenever the tab refreshes (cheap; only re-renders on change)
+	if NS.ScanAllKnown and not self.knownScanning then
+		self.knownScanning = true
+		pcall(NS.ScanAllKnown)
+		self.knownScanning = false
+	end
 	self:BuildProfPills()
 	self:LayoutColumns()
 
@@ -638,8 +676,9 @@ function CT:Refresh(keepScroll)
 	local q = self.searchText or ""
 	local cds, crafts = {}, {}
 	local all = self:GetAllRows()
-	local showKnown, showNotKnown = self:GetKnownFilter()
-	local knownMode = not (showKnown and showNotKnown)
+	local knownSel = self:GetKnownMode()
+	local showKnown, showNotKnown = knownSel ~= "not_known", knownSel ~= "known"
+	local knownMode = knownSel ~= nil
 	for _, r in ipairs(all) do
 		local rp = (r.prof and r.prof ~= "") and r.prof or "Other"
 		local okProf = (prof == "all") or (rp == prof)
@@ -652,9 +691,10 @@ function CT:Refresh(keepScroll)
 			if showKnown then okKnown = (k == true) else okKnown = (k == false) end
 		end
 		if okProf and okQ and okKnown then
-			if r.isCD then
+			local okFav = kind ~= "favorites" or (NS.IsFavorite and NS.IsFavorite(r.id)) or false
+			if okFav and r.isCD then
 				if kind ~= "crafts" then cds[#cds + 1] = r end
-			else
+			elseif okFav then
 				if kind ~= "cooldowns" then crafts[#crafts + 1] = r end
 			end
 		end
@@ -716,6 +756,8 @@ function CT:Refresh(keepScroll)
 			self.emptyLbl:SetText("Open a profession window once to detect Known recipes.")
 		elseif knownMode then
 			self.emptyLbl:SetText(showKnown and "No known recipes match the current filters." or "No not-known recipes match the current filters.")
+		elseif kind == "favorites" then
+			self.emptyLbl:SetText("No favorite recipes match the current filters. Click a star to add one.")
 		else
 			self.emptyLbl:SetText("No recipes match the current profession, type, or search.")
 		end
@@ -819,7 +861,7 @@ function CT:AcquireRow(i)
 		end
 	end)
 	row.icon:SetScript("OnMouseUp", function(_, button)
-		if row.data then ShiftClickLink(row.data.id, nil, button) end
+		if row.data then ShiftClickLink(row.data.id, nil, button, row.data.prodName or row.data.name) end
 	end)
 
 	row.nameTxt = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
@@ -883,8 +925,9 @@ function CT:AcquireRow(i)
 		if GameTooltip then GameTooltip:Hide() end
 		CT:ApplyRowBg(self)
 	end)
-	row:SetScript("OnClick", function(self)
+	row:SetScript("OnClick", function(self, button)
 		if not self.data then return end
+		if NS.HandleShiftClick(self.data.id, self.data.prodName or self.data.name, button) then return end
 		if CT.selected == self.data then
 			CT:ClearSelection()
 		else
@@ -1112,6 +1155,7 @@ function CT:UpdateDetailStar()
 		tw = min(tw, (self.detTitle:GetWidth() or 380) - 2)
 		star:ClearAllPoints()
 		star:SetPoint("LEFT", self.detTitle, "LEFT", tw + 8, 0)
+		if self.detTitleBtn then self.detTitleBtn:SetWidth(math.max(10, tw)) end
 	end
 end
 
@@ -1169,40 +1213,70 @@ function CT:UpdateDetail()
 end
 
 -- ---------------------------------------------------------------------------
--- v1.0.2: Known / Not Known filter (independent toggles, both ON = all).
 -- ---------------------------------------------------------------------------
-function CT:GetKnownFilter()
+-- v1.0.3: exclusive Known | Not Known segmented control.
+-- craftsKnownMode: nil/false = all recipes, "known" = learned only, "not_known" = not learned only.
+-- ---------------------------------------------------------------------------
+function CT:GetKnownMode()
 	local db = NS.db or {}
-	local a = db.craftsShowKnown ~= false
-	local b = db.craftsShowNotKnown ~= false
-	if not a and not b then a, b = true, true end
-	return a, b
+	if db.craftsKnownMode == nil and (db.craftsShowKnown ~= nil or db.craftsShowNotKnown ~= nil) then
+		-- migrate v1.0.2 independent toggles: exactly one on -> that mode
+		local a = db.craftsShowKnown ~= false
+		local b = db.craftsShowNotKnown ~= false
+		if a and not b then db.craftsKnownMode = "known"
+		elseif b and not a then db.craftsKnownMode = "not_known"
+		else db.craftsKnownMode = false end
+	end
+	local m = db.craftsKnownMode
+	if m == "known" or m == "not_known" then return m end
+	return nil
 end
 
-function CT:ToggleKnownFilter(which)
+function CT:SetKnownMode(mode)
 	local db = NS.db
 	if not db then return end
-	local a, b = self:GetKnownFilter()
-	if which == "known" then a = not a else b = not b end
-	if not a and not b then a, b = true, true end -- last one off -> both back on
-	db.craftsShowKnown = a
-	db.craftsShowNotKnown = b
+	local cur = self:GetKnownMode()
+	if cur == mode then
+		db.craftsKnownMode = false -- click the active one again = all
+	else
+		db.craftsKnownMode = mode
+	end
 	self:Refresh()
 end
 
+function CT:ToggleKnownFilter(which)
+	self:SetKnownMode(which == "known" and "known" or "not_known")
+end
+
 function CT:UpdateKnownButtons()
-	local a, b = self:GetKnownFilter()
-	if self.knownBtn then self.knownBtn:SetActive(a) end
-	if self.notKnownBtn then self.notKnownBtn:SetActive(b) end
-	local scanned = NS.HasAnyScannedProf and NS.HasAnyScannedProf()
+	local m = self:GetKnownMode()
+	local rows = self:GetAllRows() or {}
+	local nk, nn, nf = 0, 0, 0
+	for _, r in ipairs(rows) do
+		local k = NS.IsCraftKnown and NS.IsCraftKnown(r)
+		if k == true then nk = nk + 1 elseif k == false then nn = nn + 1 end
+		if NS.IsFavorite and NS.IsFavorite(r.id) then nf = nf + 1 end
+	end
+	if self.knownBtn then
+		self.knownBtn.text:SetText("Known (" .. nk .. ")")
+		self.knownBtn:SetWidth(math.max(52, (self.knownBtn.text:GetStringWidth() or 40) + 20))
+		self.knownBtn:SetActive(m == "known")
+	end
+	if self.notKnownBtn then
+		self.notKnownBtn.text:SetText("Not Known (" .. nn .. ")")
+		self.notKnownBtn:SetWidth(math.max(52, (self.notKnownBtn.text:GetStringWidth() or 40) + 20))
+		self.notKnownBtn:SetActive(m == "not_known")
+	end
+	if self.craftFavBtn then
+		local b = self.craftFavBtn
+		b.text:SetText("Favorites (" .. nf .. ")")
+		b:SetWidth(math.max(52, (b.text:GetStringWidth() or 40) + 20 + 14))
+		b:SetActive(NS.db.craftKind == "favorites")
+		if NS.PaintStar then NS.PaintStar(b.star, NS.db.craftKind == "favorites", false) end
+	end
 	if self.countLbl then
 		local base = self.countLbl:GetText() or ""
-		base = base:gsub("  |cff6e6354.*$", "")
-		if not scanned then
-			self.countLbl:SetText(base .. "  |cff6e6354Open a profession window once to detect Known recipes|r")
-		else
-			self.countLbl:SetText(base)
-		end
+		self.countLbl:SetText((base:gsub("  |cff6e6354.*$", "")))
 	end
 end
 
@@ -1334,7 +1408,7 @@ function CT:CreateSourcePanel()
 	end)
 	ib:SetScript("OnLeave", function() if GameTooltip then GameTooltip:Hide() end end)
 	ib:SetScript("OnClick", function(self, button)
-		if self.itemID and ShiftClickLink then ShiftClickLink(self.itemID, nil, button) end
+		if self.itemID and ShiftClickLink then ShiftClickLink(self.itemID, nil, button, self.itemName) end
 	end)
 	if ib.RegisterForClicks then ib:RegisterForClicks("LeftButtonUp", "RightButtonUp") end
 	ib:Hide()
@@ -1454,7 +1528,7 @@ function CT:UpdateSourcePanel()
 		if rit then
 			local price = rit.mkt or rit.minp
 			self.srcItem:SetText("|cff978a73Recipe item:|r " .. NS.QualityName(rit.name, rit.q) .. "  |cff978a73AH:|r " .. ((price and price > 0) and NS.FormatMoney(price, true) or "|cff6e6354--|r"))
-			self.srcItemBtn.itemID = rit.id
+			self.srcItemBtn.itemID = rit.id; self.srcItemBtn.itemName = rit.name
 			self.srcItemBtn:Show()
 		else
 			self.srcItem:SetText(info and "" or "|cff6e6354Recipe item not tracked on the AH|r")

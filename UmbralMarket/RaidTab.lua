@@ -241,6 +241,11 @@ function RT:Create(parent)
 				GameTooltip:Show()
 			end
 		end)
+		-- v1.0.3: Shift-click links the row's item to chat / AH / TSM
+		row:SetScript("OnClick", function(self, button)
+			local ld = self.lineData
+			if ld and ld.chosen then NS.HandleShiftClick(ld.chosen.id, ld.chosen.name, button) end
+		end)
 		row:SetScript("OnLeave", function(self)
 			GameTooltip:Hide()
 			if self.rowIdx and self.rowIdx % 2 == 0 then
