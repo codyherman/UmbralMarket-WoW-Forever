@@ -12,6 +12,34 @@ local floor, max, min, abs = math.floor, math.max, math.min, math.abs
 
 local ROW_H = 32
 local HDR_H = 24
+-- v1.0.2 scroll tuning: the list scrolls in PIXELS (rows 32px + section headers 24px), so one wheel notch
+-- moves about 3 rows, exactly like the Market Grid (which scrolls 3 rows per notch).
+local WHEEL_STEP = ROW_H * 3
+local ARROW_STEP = ROW_H
+
+-- Scrolls the recipe list by `px` pixels (positive = down), clamped to the scroll range.
+function CT:ScrollBy(px)
+	local sl = self.slider
+	if not sl then return end
+	local _, hi = sl:GetMinMaxValues()
+	hi = hi or 0
+	local cur = sl:GetValue() or 0
+	local nxt = max(0, min(hi, cur + px))
+	if nxt ~= cur then sl:SetValue(nxt) end
+end
+
+local function OnChildMouseWheel(_, delta)
+	CT:ScrollBy(-(delta or 0) * WHEEL_STEP)
+end
+
+-- Rows, stars and icons sit on top of the list area and are mouse-enabled, so they get the wheel first.
+-- Give them the same wheel handler so scrolling works wherever the cursor is over the list.
+local function ForwardWheel(f)
+	if not f then return end
+	if f.EnableMouseWheel then f:EnableMouseWheel(true) end
+	f:SetScript("OnMouseWheel", OnChildMouseWheel)
+end
+CT.ForwardWheel = ForwardWheel
 
 -- Column layout: fixed widths on the right, the recipe column takes the rest.
 local COLS = {
@@ -226,6 +254,40 @@ function CT:Create(parent)
 	summary:SetTextColor(unpack(C.textDim))
 	self.summary = summary
 
+	-- v1.0.2: Known / Not Known toggles (right side of the summary strip)
+	local notKnownBtn = T.CreatePill(bar2, "Not Known", 20, function()
+		CT:ToggleKnownFilter("notknown")
+	end)
+	notKnownBtn:SetPoint("RIGHT", bar2, "RIGHT", 0, 0)
+	local knownBtn = T.CreatePill(bar2, "Known", 20, function()
+		CT:ToggleKnownFilter("known")
+	end)
+	knownBtn:SetPoint("RIGHT", notKnownBtn, "LEFT", -4, 0)
+	local function KnownTip(self, which)
+		if not GameTooltip then return end
+		GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+		if which == "known" then
+			GameTooltip:SetText("Known", 0.953, 0.788, 0.373)
+			GameTooltip:AddLine("Show recipes this character has learned.", 0.92, 0.89, 0.82, true)
+		else
+			GameTooltip:SetText("Not Known", 0.953, 0.788, 0.373)
+			GameTooltip:AddLine("Show recipes this character has not learned.", 0.92, 0.89, 0.82, true)
+		end
+		GameTooltip:AddLine("Both on = all recipes. Turning the last one off turns both back on.", 0.6, 0.55, 0.45, true)
+		GameTooltip:AddLine("Learned recipes are detected when you open a profession window.", 0.6, 0.55, 0.45, true)
+		GameTooltip:Show()
+	end
+	for _, b in ipairs({ knownBtn, notKnownBtn }) do
+		local which = (b == knownBtn) and "known" or "notknown"
+		b:SetScript("OnEnter", function(self) KnownTip(self, which) end)
+		b:SetScript("OnLeave", function(self)
+			self:SetActive(self.active)
+			if GameTooltip then GameTooltip:Hide() end
+		end)
+	end
+	summary:SetPoint("RIGHT", knownBtn, "LEFT", -10, 0)
+	self.knownBtn, self.notKnownBtn = knownBtn, notKnownBtn
+
 	-- 3) Bottom detail pane
 	local detail = T.CreateFrame("Frame", nil, f)
 	detail:SetPoint("BOTTOMLEFT", 0, 0)
@@ -330,7 +392,7 @@ function CT:Create(parent)
 		mb:Hide()
 		self.matBtns[i] = mb
 	end
-	matsBox:SetScript("OnSizeChanged", function() CT:LayoutMats() end)
+	matsBox:SetScript("OnSizeChanged", function() CT:LayoutMats() end) -- v1.0.2: LayoutMats also lays out the How to Get Recipe half
 
 	-- 4) Grid
 	local gridBox = T.CreateFrame("Frame", nil, f)
@@ -404,7 +466,9 @@ function CT:Create(parent)
 	slider:SetPoint("TOPRIGHT", -2, -44)
 	slider:SetPoint("BOTTOMRIGHT", -2, 18)
 	slider:SetMinMaxValues(0, 0)
-	slider:SetValueStep(1)
+	-- pixel-based list: arrow buttons move one row (was 1px, which felt stuck)
+	slider:SetValueStep(ARROW_STEP)
+	if slider.SetObeyStepOnDrag then slider:SetObeyStepOnDrag(false) end
 	slider:SetValue(0)
 	slider:SetScript("OnValueChanged", function(_, value)
 		local v = floor((value or 0) + 0.5)
@@ -416,11 +480,7 @@ function CT:Create(parent)
 	self.slider = slider
 	self.scrollOffset = 0
 
-	listArea:SetScript("OnMouseWheel", function(_, delta)
-		local cur = CT.slider:GetValue()
-		local _, hi = CT.slider:GetMinMaxValues()
-		CT.slider:SetValue(max(0, min(hi, cur - delta * 3)))
-	end)
+	listArea:SetScript("OnMouseWheel", OnChildMouseWheel)
 
 	local empty = listArea:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
 	empty:SetPoint("TOP", 0, -40)
@@ -552,20 +612,8 @@ local function SortRows(list, sk, asc)
 end
 
 -- Two columns of up to 4 reagents each, sized to the reagents box.
-function CT:LayoutMats()
-	local box = self.matsBox
-	if not box then return end
-	local w = (box:GetWidth() or 0) - 16
-	if w < 100 then w = 480 end
-	local half = floor(w / 2)
-	for i, mb in ipairs(self.matBtns) do
-		mb:SetWidth(half - 6)
-		mb:ClearAllPoints()
-		mb:SetPoint("TOPLEFT", 8 + mb.col * half, -(24 + ((i - 1) % 4) * 27))
-	end
-end
-
-function CT:Refresh()
+-- keepScroll = true: keep the current scroll position (data refresh, known-recipe rescan).
+function CT:Refresh(keepScroll)
 	if not self.frame then return end
 	self:LayoutMats()
 	local E = NS.Engine
@@ -590,12 +638,20 @@ function CT:Refresh()
 	local q = self.searchText or ""
 	local cds, crafts = {}, {}
 	local all = self:GetAllRows()
+	local showKnown, showNotKnown = self:GetKnownFilter()
+	local knownMode = not (showKnown and showNotKnown)
 	for _, r in ipairs(all) do
 		local rp = (r.prof and r.prof ~= "") and r.prof or "Other"
 		local okProf = (prof == "all") or (rp == prof)
 		local okQ = (q == "") or (r.nameLower and r.nameLower:find(q, 1, true) ~= nil)
 			or (r.prodName and r.prodName:lower():find(q, 1, true) ~= nil)
-		if okProf and okQ then
+		local okKnown = true
+		if knownMode then
+			-- only Known: learned recipes; only Not Known: recipes not learned in a scanned profession
+			local k = NS.IsCraftKnown and NS.IsCraftKnown(r)
+			if showKnown then okKnown = (k == true) else okKnown = (k == false) end
+		end
+		if okProf and okQ and okKnown then
 			if r.isCD then
 				if kind ~= "crafts" then cds[#cds + 1] = r end
 			else
@@ -653,9 +709,16 @@ function CT:Refresh()
 	self.display = display
 	self.cdCount, self.craftCount = #cds, #crafts
 	self.countLbl:SetText(string.format("%d recipes", #cds + #crafts))
+	self:UpdateKnownButtons()
 
 	if #cds + #crafts == 0 then
-		self.emptyLbl:SetText("No recipes match the current profession, type, or search.")
+		if knownMode and NS.HasAnyScannedProf and not NS.HasAnyScannedProf() then
+			self.emptyLbl:SetText("Open a profession window once to detect Known recipes.")
+		elseif knownMode then
+			self.emptyLbl:SetText(showKnown and "No known recipes match the current filters." or "No not-known recipes match the current filters.")
+		else
+			self.emptyLbl:SetText("No recipes match the current profession, type, or search.")
+		end
 		self.emptyLbl:Show()
 	else
 		self.emptyLbl:Hide()
@@ -693,8 +756,17 @@ function CT:Refresh()
 		end
 	end
 
-	self.scrollOffset = 0
-	self.slider:SetValue(0)
+	if keepScroll then
+		-- keep position; RenderVisibleRows clamps it to the new scroll range
+		local off = self.scrollOffset or 0
+		self:RenderVisibleRows()
+		off = min(off, select(2, self.slider:GetMinMaxValues()) or off)
+		self.scrollOffset = off
+		self.slider:SetValue(off)
+	else
+		self.scrollOffset = 0
+		self.slider:SetValue(0)
+	end
 	self:RenderVisibleRows()
 	self:UpdateDetail()
 end
@@ -779,6 +851,14 @@ function CT:AcquireRow(i)
 		GameTooltip:SetText(NS.QualityName(d.name, d.q))
 		GameTooltip:AddDoubleLine("Profession:", d.prof or "", 0.8, 0.75, 0.65, 1, 1, 1)
 		GameTooltip:AddDoubleLine("Type:", CDLong(d.cdDays), 0.8, 0.75, 0.65, 1, 1, 1)
+		local ks = NS.IsCraftKnown and NS.IsCraftKnown(d)
+		if ks == true then
+			GameTooltip:AddDoubleLine("Known:", "Yes (learned by this character)", 0.8, 0.75, 0.65, 0.31, 0.82, 0.545)
+		elseif ks == false then
+			GameTooltip:AddDoubleLine("Known:", "No (not learned by this character)", 0.8, 0.75, 0.65, 0.6, 0.55, 0.45)
+		else
+			GameTooltip:AddDoubleLine("Known:", "Unknown - open " .. ((d.prof and d.prof ~= "") and d.prof or "the profession") .. " once", 0.8, 0.75, 0.65, 0.6, 0.55, 0.45)
+		end
 		if d.prodName and d.prodName ~= d.name then
 			GameTooltip:AddDoubleLine("Makes:", (d.craftQty or 1) .. "x " .. d.prodName, 0.8, 0.75, 0.65, 1, 1, 1)
 		elseif (d.craftQty or 1) > 1 then
@@ -814,6 +894,9 @@ function CT:AcquireRow(i)
 			CT:UpdateDetail()
 		end
 	end)
+	ForwardWheel(row)
+	ForwardWheel(row.star)
+	ForwardWheel(row.icon)
 	row:Hide()
 	self.rows[i] = row
 	return row
@@ -936,8 +1019,13 @@ function CT:RenderVisibleRows()
 			self:ApplyRowBg(row)
 			row.star:Update()
 			row.icon:SetItem(r.icon, r.q)
+			local kstat = NS.IsCraftKnown and NS.IsCraftKnown(r)
+			local kmark = ""
+			if kstat == true then kmark = " |cff4fd18b*|r"
+			elseif kstat == false then kmark = " |cff6e6354[?]|r" end
+			row:SetAlpha(kstat == false and 0.72 or 1)
 			local qtyTag = (r.craftQty or 1) > 1 and (" |cff978a73x" .. r.craftQty .. "|r") or ""
-			row.nameTxt:SetText(NS.QualityName(r.name, r.q) .. qtyTag)
+			row.nameTxt:SetText(NS.QualityName(r.name, r.q) .. qtyTag .. kmark)
 			row.profTxt:SetText("|cffcdbfa7" .. ((r.prof and r.prof ~= "") and r.prof or "Other") .. "|r")
 			row.cdTxt:SetText(CDLabel(r.cdDays))
 			row.matsTxt:SetText(NS.FormatMoney(r.matsCost, true))
@@ -1032,6 +1120,9 @@ function CT:UpdateDetail()
 	self:UpdateDetailStar()
 	for _, mb in ipairs(self.matBtns) do mb.mat = nil; mb:Hide() end
 	if not it then
+		self.matsShown = 0
+		self:LayoutMats()
+		self:UpdateSourcePanel()
 		self.detIcon:SetItem(nil, 1)
 		self.detTitle:SetText("|cff978a73Select a recipe to see its reagents, profit and sell rate|r")
 		self.detSub:SetText("")
@@ -1062,6 +1153,8 @@ function CT:UpdateDetail()
 	self.detStats4:SetText("Profit = sell price x 0.95 - AH cost of reagents")
 
 	local mats = it.matsDetail or {}
+	self.matsShown = min(#mats, #self.matBtns)
+	self:LayoutMats()
 	for i = 1, min(#mats, #self.matBtns) do
 		local mb = self.matBtns[i]
 		local m = mats[i]
@@ -1071,5 +1164,308 @@ function CT:UpdateDetail()
 		mb.txt:SetText(NS.QualityName(m.qty .. "x " .. m.name, m.q))
 		mb.sub:SetText(NS.FormatMoney(m.unit, true) .. " |cff6e6354ea|r  =  " .. NS.FormatMoney(m.total, true))
 		mb:Show()
+	end
+	self:UpdateSourcePanel()
+end
+
+-- ---------------------------------------------------------------------------
+-- v1.0.2: Known / Not Known filter (independent toggles, both ON = all).
+-- ---------------------------------------------------------------------------
+function CT:GetKnownFilter()
+	local db = NS.db or {}
+	local a = db.craftsShowKnown ~= false
+	local b = db.craftsShowNotKnown ~= false
+	if not a and not b then a, b = true, true end
+	return a, b
+end
+
+function CT:ToggleKnownFilter(which)
+	local db = NS.db
+	if not db then return end
+	local a, b = self:GetKnownFilter()
+	if which == "known" then a = not a else b = not b end
+	if not a and not b then a, b = true, true end -- last one off -> both back on
+	db.craftsShowKnown = a
+	db.craftsShowNotKnown = b
+	self:Refresh()
+end
+
+function CT:UpdateKnownButtons()
+	local a, b = self:GetKnownFilter()
+	if self.knownBtn then self.knownBtn:SetActive(a) end
+	if self.notKnownBtn then self.notKnownBtn:SetActive(b) end
+	local scanned = NS.HasAnyScannedProf and NS.HasAnyScannedProf()
+	if self.countLbl then
+		local base = self.countLbl:GetText() or ""
+		base = base:gsub("  |cff6e6354.*$", "")
+		if not scanned then
+			self.countLbl:SetText(base .. "  |cff6e6354Open a profession window once to detect Known recipes|r")
+		else
+			self.countLbl:SetText(base)
+		end
+	end
+end
+
+
+-- ---------------------------------------------------------------------------
+-- v1.0.2: "How to Get Recipe" (right half of the bottom reagents box).
+-- Sources verified against WoW Classic 1.12 data (Wowhead Classic / wow-guides Classic Era pages).
+-- Keyed by recipe spell id (row.recipeId). WoW Forever custom recipes are marked forever = true and
+-- never get an invented NPC/boss source.
+-- ---------------------------------------------------------------------------
+local RECIPE_SOURCES = {
+	-- Alchemy transmutes
+	[9943]  = { skill = 275, src = "Reputation: Argent Dawn (Honored) - Argent Dawn quartermasters" },
+	[9840]  = { skill = 275, src = "Vendor: Alchemist Pestlezugg (Gadgetzan, Tanaris)" },
+	[9945]  = { skill = 275, src = "World drop (e.g. Nefarian, Twilight Emissary, Nightmare Whelp)" },
+	[9944]  = { skill = 275, src = "Reputation: Timbermaw Hold (Friendly) - Meilosh (Felwood)" },
+	[13146] = { skill = 300, src = "Reputation: Thorium Brotherhood (Friendly) - Lokhtos Darkbargainer (Blackrock Depths)" },
+	[9946]  = { skill = 275, src = "Vendor: Plugger Spazzring (Blackrock Depths, Grim Guzzler)" },
+	[6020]  = { skill = 225, src = "Vendor: Alchemist Pestlezugg (Gadgetzan, Tanaris)" },
+	[9950]  = { skill = 275, src = "World drop (e.g. Nefarian, Blackrock Warlock, Nightmare Scalebane)" },
+	[6021]  = { skill = 225, src = "Vendor: Alchemist Pestlezugg (Gadgetzan, Tanaris)" },
+	[9947]  = { skill = 275, src = "World drop (e.g. Nefarian, Nightmare Whelp, Silicate Feeder)" },
+	[9948]  = { skill = 275, src = "Vendor: Magnus Frostwake (outside Scholomance)" },
+	[9949]  = { skill = 275, src = "World drop (e.g. Nefarian, Azuregos, Twilight Emissary)" },
+	-- Tailoring
+	[10487] = { skill = 250, src = "Vendor: Qia (Everlook, Winterspring)" },
+	[10428] = { skill = 290, src = "Trainer: Tailoring trainer" },
+	[13814] = { skill = 275, src = "Vendor: Mishta (Cenarion Hold, Silithus) - Cenarion Circle" },
+	[2398]  = { skill = 200, src = "Trainer: Tailoring trainer" },
+	[6585]  = { skill = 215, src = "Trainer: Tailoring trainer" },
+	[10420] = { skill = 280, src = "Trainer: Tailoring trainer" },
+	[6601]  = { skill = 225, src = "Trainer: Tailoring trainer" },
+	-- Leatherworking
+	[12352] = { skill = 300, src = "Trainer: Leatherworking trainer" },
+	[10769] = { skill = 270, src = "Vendor: Gigget Zipcoil (Everlook, Winterspring)" },
+	[10786] = { skill = 285, src = "Trainer: Leatherworking trainer" },
+	[10775] = { skill = 275, src = "World drop: Pattern: Warbear Harness" },
+	[10798] = { skill = 300, src = "World drop: Pattern: Devilsaur Leggings (Un'Goro Crater)" },
+	[5683]  = { skill = 225, src = "Trainer: Leatherworking trainer (Dragonscale)" },
+	[10773] = { skill = 275, src = "Vendor: Qia (Everlook, Winterspring)" },
+	[10789] = { skill = 290, src = "Vendor: Nergal (Un'Goro Crater)" },
+	[10756] = { skill = 250, src = "Trainer: Leatherworking trainer" },
+	-- Blacksmithing
+	[11480] = { skill = 275, src = "Trainer: Blacksmithing trainer" },
+	[9176]  = { skill = 295, src = "Quest reward: Imperial Plate Boots (Blacksmithing quest)" },
+	[9168]  = { skill = 275, src = "World drop: Plans: Thorium Shield Spike" },
+	[5334]  = { skill = 240, src = "Trainer: Blacksmithing trainer" },
+	[5348]  = { skill = 245, src = "Trainer: Blacksmithing trainer" },
+	[5344]  = { skill = 225, src = "World drop: Plans: Wicked Mithril Blade" },
+	[12302] = { skill = 300, src = "World drop: Plans: Elemental Sharpening Stone (Molten Core)" },
+	-- Engineering
+	[12432] = { skill = 265, src = "Drop: Weapon Technician (Blackrock Depths)" },
+	[4927]  = { skill = 225, src = "Trainer: Goblin Engineering trainers (specialization)" },
+	[12425] = { skill = 260, src = "Trainer: Engineering trainer" },
+	[11237] = { skill = 285, src = "Vendor: Engineering recipe vendor (Schematic: Delicate Arcanite Converter)" },
+	[11235] = { skill = 275, src = "Vendor: Xizzer Fizzbolt (Everlook, Winterspring)" },
+	[12296] = { skill = 300, src = "Trainer: Engineering trainer" },
+}
+-- WoW Forever custom recipes (spell id >= 50000 here): profession only, no invented sources.
+local FOREVER_CUSTOM_FROM = 50000
+CT.RECIPE_SOURCES = RECIPE_SOURCES
+
+local RECIPE_PREFIXES = { "Recipe: ", "Pattern: ", "Plans: ", "Formula: ", "Schematic: ", "Manual: ", "Blueprint: " }
+local recipeItemByName
+local function FindRecipeItem(row)
+	local raw = UmbralMarketData
+	if not raw or type(raw.items) ~= "table" or not row or not row.name then return nil end
+	if not recipeItemByName then
+		recipeItemByName = {}
+		for id, it in pairs(raw.items) do
+			if type(it) == "table" and type(it.name) == "string" then recipeItemByName[it.name:lower()] = it end
+		end
+	end
+	local base = row.name:lower()
+	for _, p in ipairs(RECIPE_PREFIXES) do
+		local it = recipeItemByName[(p .. row.name):lower()]
+		if it then return it end
+	end
+	-- transmutes: "Transmute: Arcanite" -> "Recipe: Transmute Arcanite"
+	local alt = base:gsub(": ", " ")
+	if alt ~= base then
+		local it = recipeItemByName["recipe: " .. alt]
+		if it then return it end
+	end
+	return nil
+end
+CT.FindRecipeItem = FindRecipeItem
+
+local function PlayerName()
+	return (UnitName and UnitName("player")) or "you"
+end
+
+function CT:CreateSourcePanel()
+	local box = self.matsBox
+	if not box or self.srcTitle then return end
+	local div = box:CreateTexture(nil, "ARTWORK")
+	div:SetWidth(1)
+	div:SetColorTexture(C.lineMed[1], C.lineMed[2], C.lineMed[3], 0.8)
+	self.srcDivider = div
+
+	local title = box:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+	title:SetJustifyH("LEFT")
+	title:SetText("|cffc9a36bHow to Get Recipe|r")
+	self.srcTitle = title
+
+	local toggle = T.CreatePill(box, "Show source", 16, function()
+		CT.sourceExpanded = not CT:IsSourceExpanded()
+		CT:UpdateSourcePanel()
+	end)
+	toggle:SetWidth(74)
+	self.srcToggle = toggle
+
+	local function Line()
+		local fs = box:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+		fs:SetJustifyH("LEFT")
+		fs:SetWordWrap(true)
+		return fs
+	end
+	self.srcStatus = Line()
+	self.srcProf = Line()
+	self.srcHow = Line()
+	self.srcItem = Line()
+
+	-- recipe item: hover tooltip + shift-click link
+	local ib = CreateFrame("Button", nil, box)
+	ib:SetHeight(16)
+	ib:SetScript("OnEnter", function(self)
+		if self.itemID and ShowItemTooltip then ShowItemTooltip(self, self.itemID) end
+	end)
+	ib:SetScript("OnLeave", function() if GameTooltip then GameTooltip:Hide() end end)
+	ib:SetScript("OnClick", function(self, button)
+		if self.itemID and ShiftClickLink then ShiftClickLink(self.itemID, nil, button) end
+	end)
+	if ib.RegisterForClicks then ib:RegisterForClicks("LeftButtonUp", "RightButtonUp") end
+	ib:Hide()
+	self.srcItemBtn = ib
+
+	box:SetScript("OnSizeChanged", function() CT:LayoutMats() end)
+end
+
+-- Mats layout inside the LEFT half of the box: <=4 mats in one column, 5+ mats in two compact mini-columns.
+function CT:LayoutMats()
+	local box = self.matsBox
+	if not box then return end
+	self:CreateSourcePanel()
+	local bw = box:GetWidth() or 0
+	if bw < 200 then bw = 520 end
+	local half = floor(bw * 0.52)
+	self.matsHalfW = half
+	local n = self.matsShown or 0
+	local twoCols = n > 4
+	local innerW = half - 16
+	local rows = twoCols and math.ceil(n / 2) or math.max(n, 1)
+	local boxH = box:GetHeight() or 134
+	local avail = boxH - 26 - 4
+	local rowH = twoCols and 26 or 27
+	if rows > 0 and rows * rowH > avail then rowH = max(18, floor(avail / rows)) end
+	local colW = twoCols and floor(innerW / 2) or innerW
+	for i, mb in ipairs(self.matBtns) do
+		local col, rIdx
+		if twoCols then
+			local per = math.ceil(n / 2)
+			col = (i > per) and 1 or 0
+			rIdx = (i > per) and (i - per - 1) or (i - 1)
+		else
+			col, rIdx = 0, i - 1
+		end
+		mb:SetWidth(colW - (twoCols and 4 or 0))
+		mb:SetHeight(rowH)
+		mb:ClearAllPoints()
+		mb:SetPoint("TOPLEFT", 8 + col * colW, -(24 + rIdx * rowH))
+		local iconSz = math.min(22, rowH - 2)
+		if mb.icon.SetSize then mb.icon:SetSize(iconSz, iconSz) end
+	end
+	-- divider + right half anchors
+	local div = self.srcDivider
+	div:ClearAllPoints()
+	div:SetPoint("TOPLEFT", box, "TOPLEFT", half, -8)
+	div:SetPoint("BOTTOMLEFT", box, "BOTTOMLEFT", half, 8)
+	local rx = half + 12
+	self.srcTitle:ClearAllPoints()
+	self.srcTitle:SetPoint("TOPLEFT", box, "TOPLEFT", rx, -7)
+	self.srcToggle:ClearAllPoints()
+	self.srcToggle:SetPoint("TOPRIGHT", box, "TOPRIGHT", -8, -4)
+	local rw = bw - rx - 10
+	local ys = { -26, -44, -62, -104 }
+	local lines = { self.srcStatus, self.srcProf, self.srcHow, self.srcItem }
+	for i, fs in ipairs(lines) do
+		fs:ClearAllPoints()
+		fs:SetPoint("TOPLEFT", box, "TOPLEFT", rx, ys[i])
+		fs:SetWidth(rw)
+	end
+	self.srcHow:SetHeight(40)
+	self.srcItemBtn:ClearAllPoints()
+	self.srcItemBtn:SetPoint("TOPLEFT", box, "TOPLEFT", rx, -102)
+	self.srcItemBtn:SetSize(max(20, rw), 18)
+end
+
+function CT:IsSourceExpanded()
+	local it = self.selected
+	local known = it and NS.IsCraftKnown and NS.IsCraftKnown(it)
+	if self.sourceExpanded ~= nil and self.sourceExpandedFor == it then return self.sourceExpanded end
+	-- default: collapsed for known recipes, expanded otherwise
+	return known ~= true
+end
+
+function CT:UpdateSourcePanel()
+	self:CreateSourcePanel()
+	local it = self.selected
+	if self.sourceExpandedFor ~= it then
+		self.sourceExpandedFor = it
+		self.sourceExpanded = nil -- auto-collapse back when selecting another recipe
+	end
+	local lines = { self.srcStatus, self.srcProf, self.srcHow, self.srcItem }
+	if not it then
+		for _, fs in ipairs(lines) do fs:SetText("") end
+		self.srcToggle:Hide()
+		self.srcItemBtn:Hide()
+		self.srcItemBtn.itemID = nil
+		return
+	end
+	local known = NS.IsCraftKnown and NS.IsCraftKnown(it)
+	if known == true then
+		self.srcStatus:SetText("|cff4fd18bAlready known|r")
+	elseif known == false then
+		self.srcStatus:SetText("|cffdd8f5aNot known|r |cff978a73on " .. PlayerName() .. "|r")
+	else
+		self.srcStatus:SetText("|cff978a73Open profession window to check|r")
+	end
+	local expanded = self:IsSourceExpanded()
+	self.srcToggle:Show()
+	self.srcToggle.text:SetText(expanded and "Hide" or "Show source")
+
+	local prof = (it.prof and it.prof ~= "") and it.prof or "Other"
+	local info = it.recipeId and RECIPE_SOURCES[it.recipeId]
+	local custom = (not info) and ((it.recipeId or 0) >= FOREVER_CUSTOM_FROM or (it.id or 0) >= 200000)
+	if expanded then
+		local ptxt = "|cff978a73Profession:|r |cffcdbfa7" .. prof .. (info and info.skill and (" (" .. info.skill .. ")") or "") .. "|r"
+		if it.cdDays and it.cdDays > 0 then ptxt = ptxt .. "  |cff978a73" .. CDLong(it.cdDays) .. "|r" end
+		self.srcProf:SetText(ptxt)
+		if info then
+			self.srcHow:SetText("|cff978a73Source:|r |cffcdbfa7" .. info.src .. "|r")
+		elseif custom then
+			self.srcHow:SetText("|cff978a73Source:|r |cffcdbfa7WoW Forever recipe - check Trainer / AH|r")
+		else
+			self.srcHow:SetText("|cff978a73Source:|r |cffcdbfa7Trainer / Auction House|r")
+		end
+		local rit = FindRecipeItem(it)
+		if rit then
+			local price = rit.mkt or rit.minp
+			self.srcItem:SetText("|cff978a73Recipe item:|r " .. NS.QualityName(rit.name, rit.q) .. "  |cff978a73AH:|r " .. ((price and price > 0) and NS.FormatMoney(price, true) or "|cff6e6354--|r"))
+			self.srcItemBtn.itemID = rit.id
+			self.srcItemBtn:Show()
+		else
+			self.srcItem:SetText(info and "" or "|cff6e6354Recipe item not tracked on the AH|r")
+			self.srcItemBtn.itemID = nil
+			self.srcItemBtn:Hide()
+		end
+	else
+		self.srcProf:SetText("")
+		self.srcHow:SetText("")
+		self.srcItem:SetText("")
+		self.srcItemBtn.itemID = nil
+		self.srcItemBtn:Hide()
 	end
 end

@@ -160,7 +160,11 @@ function BB:Create(parent)
 			end
 			OV.selectedItem = self.data
 			OV.userCleared = false
-			if NS.UI then NS.UI:ShowTab("overview") end
+			if OV.SelectItemInList then
+				OV:SelectItemInList(self.data) -- opens the Market Grid, selects the row and scrolls to it
+			elseif NS.UI then
+				NS.UI:ShowTab("overview")
+			end
 		end)
 		b:Hide()
 		self.bubbles[i] = b

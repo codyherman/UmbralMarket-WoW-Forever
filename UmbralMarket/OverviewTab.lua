@@ -253,11 +253,19 @@ function OV:Create(parent)
 		self.subButtons[sv.id] = b
 	end
 
-	local searchBox = T.CreateSearchBox(bar1, 185, 24, function(txt)
+	-- v1.0.2 toolbar: left = connected view tab strip, right = flush-right utility cluster
+	-- (Columns | "N items" | Search), with clean empty space in between.
+	local barLine = bar1:CreateTexture(nil, "ARTWORK")
+	barLine:SetHeight(1)
+	barLine:SetPoint("BOTTOMLEFT", 0, 0)
+	barLine:SetPoint("BOTTOMRIGHT", 0, 0)
+	barLine:SetColorTexture(C.lineMed[1], C.lineMed[2], C.lineMed[3], 0.7)
+
+	local searchBox = T.CreateSearchBox(bar1, 185, 22, function(txt)
 		self.searchText = txt:lower()
 		self:RefreshRows()
 	end)
-	searchBox:SetPoint("RIGHT", 0, 0)
+	searchBox:SetPoint("RIGHT", 0, 1)
 	self.searchBox = searchBox
 
 	local countLbl = bar1:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
@@ -273,6 +281,11 @@ function OV:Create(parent)
 	self.bar2 = bar2
 
 	self.catButtons = {}
+	local catLine = bar2:CreateTexture(nil, "ARTWORK")
+	catLine:SetHeight(1)
+	catLine:SetPoint("BOTTOMLEFT", 0, 0)
+	catLine:SetPoint("BOTTOMRIGHT", 0, 0)
+	catLine:SetColorTexture(C.line[1], C.line[2], C.line[3], 0.6)
 	local cx = 0
 	for _, cat in ipairs(NS.CATEGORIES) do
 		local b = T.CreatePill(bar2, cat.label, 20, function()
@@ -300,7 +313,8 @@ function OV:Create(parent)
 	favBtn.star = favStar
 	favBtn.text:ClearAllPoints()
 	favBtn.text:SetPoint("LEFT", favStar, "RIGHT", 3, 0)
-	favBtn:SetPoint("RIGHT", self.countLbl, "LEFT", -12, 0)
+	-- placed at the end of the view tab strip by OV:LayoutToolbar()
+	favBtn:SetPoint("LEFT", px, 0)
 	favBtn:SetScript("OnEnter", function(self)
 		if not self.active then
 			self:SetBackdropBorderColor(C.bronze[1], C.bronze[2], C.bronze[3], 0.65)
@@ -324,7 +338,7 @@ function OV:Create(parent)
 		OV:ToggleColumnsMenu(self)
 	end)
 	colBtn:SetWidth(max(64, colBtn:GetWidth() - 6))
-	colBtn:SetPoint("RIGHT", favBtn, "LEFT", -6, 0)
+	colBtn:SetPoint("RIGHT", countLbl, "LEFT", -10, 1)
 	colBtn:SetScript("OnEnter", function(self)
 		if not self.active then
 			self:SetBackdropBorderColor(C.bronze[1], C.bronze[2], C.bronze[3], 0.65)
@@ -513,6 +527,7 @@ function OV:Create(parent)
 
 		hb:SetScript("OnEnter", function(self)
 			if self.col.sort then self.text:SetTextColor(unpack(C.gold)) end
+			if OV.colDrag or OV.colPress then return end
 			ShowHeaderTip(self)
 		end)
 		hb:SetScript("OnLeave", function(self)
@@ -523,11 +538,12 @@ function OV:Create(parent)
 			if GameTooltip and GameTooltip.IsOwned and GameTooltip:IsOwned(self) then GameTooltip:Hide() end
 		end)
 
-		-- Right-click opens the Columns menu; left-drag moves the column (left-click still sorts)
+		-- Right-click opens the Columns menu; press + drag >= 6px moves the column with the floating
+		-- squeeze-in animation (a plain left-click still sorts). Mouse down/up instead of OnDragStart so
+		-- the click-vs-drag threshold is ours and the click never sorts after a drag.
 		if hb.RegisterForClicks then hb:RegisterForClicks("LeftButtonUp", "RightButtonUp") end
-		if hb.RegisterForDrag then hb:RegisterForDrag("LeftButton") end
-		hb:SetScript("OnDragStart", function(self) OV:StartColumnDrag(self) end)
-		hb:SetScript("OnDragStop", function(self) OV:StopColumnDrag(self) end)
+		hb:SetScript("OnMouseDown", function(self, button) OV:ColumnPress(self, button) end)
+		hb:SetScript("OnMouseUp", function(self, button) OV:ColumnRelease(self, button) end)
 
 		if col.sort then
 			hb:SetScript("OnClick", function(self, button)
@@ -535,6 +551,7 @@ function OV:Create(parent)
 					OV:ToggleColumnsMenu(self)
 					return
 				end
+				if OV:ConsumeDragClick(self) then return end
 				local sk = col.sort
 				if NS.db.subView == "cooldowns" then
 					if col.key == "price" then sk = "profit"
@@ -552,6 +569,7 @@ function OV:Create(parent)
 		else
 			hb:SetScript("OnClick", function(self, button)
 				if button == "RightButton" then OV:ToggleColumnsMenu(self) end
+				OV:ConsumeDragClick(self)
 			end)
 		end
 
@@ -640,6 +658,14 @@ function OV:Create(parent)
 
 	self.rows = {}
 	self:EnsureRowPool(24)
+
+	-- v1.0.2: restyle the toolbar as connected tabs
+	self:StyleToolbarTabs()
+	-- v1.0.2: closing the window/tab mid column-drag cancels cleanly (no stuck floating header)
+	local function cancelDrag() OV:CancelColumnDrag() end
+	if NS.UI and NS.UI.frame then NS.UI.frame:HookScript("OnHide", cancelDrag) end
+	f:HookScript("OnHide", cancelDrag)
+	hdr:HookScript("OnHide", cancelDrag)
 
 	f:SetScript("OnSizeChanged", function()
 		self:LayoutTiles()
@@ -836,6 +862,9 @@ end
 -- Lays out the visible columns in the saved order and fits them exactly to the table width:
 -- extra room goes to Item; overflow shrinks columns proportionally toward their minimums.
 function OV:LayoutColumns()
+	if self.colDrag and not self.colDragInternal then
+		self:CancelColumnDrag() -- window resized / columns changed from elsewhere mid-drag
+	end
 	if not self.hdr or not self.colHeaders then return end
 	local totalW = self.hdr:GetWidth()
 	if not totalW or totalW < 200 then return end
@@ -937,14 +966,22 @@ function OV:ApplyColumnLayout()
 end
 
 -- ---------------------------------------------------------------------------
--- Drag a column header left/right to reorder (left-click still sorts).
+-- v1.0.2: Drag a column header left/right to reorder, with a floating header and a flowy
+-- "squeeze in between" gap. Press + move < 6px = plain click (sorts). Press + move >= 6px = drag.
 -- ---------------------------------------------------------------------------
+local DRAG_THRESHOLD = 6
+local EASE_RATE = 18
+local FLOAT_RATE = 26
+local SETTLE_TIME = 0.12
+local SETTLE_MAX = 0.30
+local exp = math.exp
+
 function OV:CursorXInHeader()
 	local cx = GetCursorPosition() / (self.hdr:GetEffectiveScale() or 1)
 	return cx - (self.hdr:GetLeft() or 0)
 end
 
--- Returns the drop boundary (0..#visible) and the visible key that should follow the dragged column.
+-- Kept for compatibility: drop boundary (0..#visible) and the visible key that follows it.
 function OV:DropTargetAt(x)
 	local L = self.colLayout
 	if not L then return 0, nil end
@@ -956,57 +993,399 @@ function OV:DropTargetAt(x)
 	return #vis, nil
 end
 
-function OV:UpdateDropLine()
-	local line = self.dropLine
-	if not line or not self.dragKey or not self.colLayout then return end
-	local x = self:CursorXInHeader()
-	local b = self:DropTargetAt(x)
-	local L = self.colLayout
-	local bx
-	if b < #L.vis then bx = L.xOf[L.vis[b + 1]] else bx = L.totalW end
-	bx = max(1, min(L.totalW - 1, bx))
-	line:ClearAllPoints()
-	line:SetPoint("TOP", self.hdr, "TOPLEFT", bx, 0)
-	line:SetPoint("BOTTOM", self.listArea, "BOTTOMLEFT", bx, 0)
-	line:Show()
+local function LeftDown()
+	if not IsMouseButtonDown then return true end
+	return IsMouseButtonDown("LeftButton") and true or false
 end
 
-function OV:StartColumnDrag(hb)
-	if not hb or not hb.col then return end
-	self.dragKey = hb.col.key
-	self.dragHeader = hb
-	if GameTooltip then GameTooltip:Hide() end
-	hb:SetAlpha(0.55)
-	if not self.dragWatcher then
-		local w = CreateFrame("Frame", nil, self.hdr)
-		w:SetScript("OnUpdate", function()
-			if not OV.dragKey then return end
-			if IsMouseButtonDown and not IsMouseButtonDown("LeftButton") then
-				OV:StopColumnDrag(OV.dragHeader)
-				return
-			end
-			OV:UpdateDropLine()
-		end)
-		self.dragWatcher = w
-	end
-	self:UpdateDropLine()
+local function EnsureDriver(self)
+	if self.colDragDriver then return self.colDragDriver end
+	local w = CreateFrame("Frame", nil, self.hdr)
+	w:SetScript("OnUpdate", function(_, elapsed) OV:ColumnDragUpdate(elapsed or 0) end)
+	w:Hide()
+	self.colDragDriver = w
+	self.dragWatcher = w
+	return w
 end
 
-function OV:StopColumnDrag(hb)
-	local key = self.dragKey
-	if not key then return end
-	local x = self:CursorXInHeader()
-	local _, beforeKey = self:DropTargetAt(x)
-	self.dragKey = nil
-	self.dragHeader = nil
+local function EnsureFloat(self)
+	if self.dragFloat then return self.dragFloat end
+	local fl = T.CreateFrame("Frame", nil, self.hdr)
+	fl:SetFrameStrata("TOOLTIP")
+	fl:SetHeight(28)
+	if fl.EnableMouse then fl:EnableMouse(false) end
+	local shadow = fl:CreateTexture(nil, "BACKGROUND")
+	shadow:SetPoint("TOPLEFT", -3, 3)
+	shadow:SetPoint("BOTTOMRIGHT", 4, -5)
+	shadow:SetColorTexture(0, 0, 0, 0.45)
+	fl.shadow = shadow
+	T.SkinPanel(fl, true)
+	if fl.SetBackdropColor then fl:SetBackdropColor(0.16, 0.12, 0.07, 0.98) end
+	if fl.SetBackdropBorderColor then fl:SetBackdropBorderColor(C.gold[1], C.gold[2], C.gold[3], 0.95) end
+	local fs = fl:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+	fs:SetPoint("LEFT", 6, 0)
+	fs:SetPoint("RIGHT", -6, 0)
+	fs:SetWordWrap(false)
+	fs:SetTextColor(unpack(C.gold2 or C.gold))
+	fl.text = fs
+	fl:Hide()
+	self.dragFloat = fl
+	return fl
+end
+
+local function EnsureSlot(self)
+	if self.dropSlot then return self.dropSlot end
+	local slot = CreateFrame("Frame", nil, self.hdr)
+	slot:SetFrameLevel(self.hdr:GetFrameLevel())
+	local fill = slot:CreateTexture(nil, "BACKGROUND")
+	fill:SetPoint("TOPLEFT", 1, 0)
+	fill:SetPoint("BOTTOMRIGHT", self.listArea, "BOTTOMRIGHT", -1, 0)
+	fill:SetColorTexture(C.gold[1], C.gold[2], C.gold[3], 0.10)
+	slot.fill = fill
+	local l = slot:CreateTexture(nil, "ARTWORK")
+	l:SetWidth(2)
+	l:SetPoint("TOPLEFT", 0, 0)
+	l:SetPoint("BOTTOMLEFT", self.listArea, "BOTTOMLEFT", 0, 0)
+	l:SetColorTexture(C.gold[1], C.gold[2], C.gold[3], 0.75)
+	local rr = slot:CreateTexture(nil, "ARTWORK")
+	rr:SetWidth(2)
+	rr:SetPoint("TOPRIGHT", 0, 0)
+	rr:SetPoint("BOTTOMRIGHT", self.listArea, "BOTTOMRIGHT", 0, 0)
+	rr:SetColorTexture(C.gold[1], C.gold[2], C.gold[3], 0.75)
+	slot:Hide()
+	self.dropSlot = slot
+	-- keep the old drop line object (hidden) so anything referencing it stays safe
 	if self.dropLine then self.dropLine:Hide() end
-	if hb then hb:SetAlpha(1) end
-	for _, h in ipairs(self.colHeaders) do h:SetAlpha(1) end
-	if beforeKey ~= key then
+	return slot
+end
+
+-- Left edge X (relative to hdr) of the gap at insertion slot s (0..nOthers).
+local function GapX(D, s)
+	local n = D.nOthers
+	if n == 0 then return 0 end
+	if s < n then return D.others[s + 1].targetX end
+	local last = D.others[n]
+	return last.targetX + last.w
+end
+
+local function PlaceColumn(self, key, x)
+	local hb = self:HeaderFor(key)
+	if hb then
+		hb:ClearAllPoints()
+		hb:SetPoint("TOPLEFT", x, 0)
+	end
+	for _, row in ipairs(self.rows) do
+		local cell = row.cells[key]
+		if cell then
+			cell:ClearAllPoints()
+			cell:SetPoint("TOPLEFT", x, 0)
+		end
+	end
+end
+
+-- Recomputes target X for every non-dragged column so a gap of the dragged width opens at slot s.
+local function ComputeTargets(D)
+	local x = 0
+	local s = D.slot
+	for j = 1, D.nOthers do
+		if j - 1 == s then x = x + D.dragW end
+		local o = D.others[j]
+		o.targetX = x
+		x = x + o.w
+	end
+end
+
+-- Insertion slot from the floating header's center vs. the ORIGINAL midpoints of the other columns
+-- (stable: never oscillates while the other columns are sliding).
+local function SlotFor(D, centerX)
+	local s = 0
+	for j = 1, D.nOthers do
+		if centerX > D.others[j].mid then s = s + 1 end
+	end
+	return s
+end
+
+function OV:ColumnPress(hb, button)
+	if button == "RightButton" then
+		if self.colDrag or self.colPress then self:CancelColumnDrag() end
+		return
+	end
+	if button ~= "LeftButton" or not hb or not hb.col then return end
+	if self.colDrag then self:CancelColumnDrag() end
+	self.dragClickSuppress = nil -- a new press: any stale post-drag flag is gone
+	if not self.colLayout then return end
+	self.colPress = hb
+	self.colPressX = self:CursorXInHeader()
+	EnsureDriver(self):Show()
+end
+
+function OV:BeginColumnDrag(hb)
+	local L = self.colLayout
+	if not L or not hb then return end
+	local key = hb.col.key
+	local D = self.colDragState or { others = {} }
+	self.colDragState = D
+	D.key = key
+	D.hb = hb
+	D.phase = "drag"
+	D.dragW = L.widths[key] or hb:GetWidth() or 40
+	D.origX = L.xOf[key] or 0
+	D.totalW = L.totalW
+	D.n = #L.vis
+	local n = 0
+	D.origIndex = 1
+	for p, k in ipairs(L.vis) do
+		if k == key then
+			D.origIndex = p
+		else
+			n = n + 1
+			local o = D.others[n] or {}
+			D.others[n] = o
+			o.key = k
+			o.w = L.widths[k]
+			o.baseX = L.xOf[k]
+			o.mid = L.xOf[k] + L.widths[k] / 2
+			o.curX = L.xOf[k]
+			o.targetX = L.xOf[k]
+		end
+	end
+	D.nOthers = n
+	-- grab offset: where inside the header the cursor pressed
+	D.grabDX = (self.colPressX or (D.origX + D.dragW / 2)) - D.origX
+	if D.grabDX < 0 then D.grabDX = 0 elseif D.grabDX > D.dragW then D.grabDX = D.dragW end
+	D.floatX = D.origX
+	D.floatTargetX = D.origX
+	D.lift = 0
+	-- original slot among the others
+	local s = 0
+	for j = 1, n do if D.others[j].baseX < D.origX then s = s + 1 end end
+	D.slot = s
+	D.origSlot = s
+	self.colDrag = D
+	self.dragKey = key
+	self.dragHeader = hb
+	self.colPress = nil
+
+	if GameTooltip then GameTooltip:Hide() end
+	hb:SetAlpha(0.22) -- ghost of the original slot
+
+	local fl = EnsureFloat(self)
+	fl:SetWidth(D.dragW)
+	fl.text:SetJustifyH(hb.col.align or "LEFT")
+	fl.text:SetText(hb.text:GetText() or hb.col.label)
+	fl:ClearAllPoints()
+	fl:SetPoint("TOPLEFT", self.hdr, "TOPLEFT", D.floatX, 0)
+	fl:Show()
+
+	local slot = EnsureSlot(self)
+	slot:SetWidth(D.dragW)
+	self:UpdateDropSlot()
+	slot:Show()
+	ComputeTargets(D)
+	EnsureDriver(self):Show()
+end
+
+function OV:UpdateDropSlot()
+	local D = self.colDrag
+	local slot = self.dropSlot
+	if not D or not slot then return end
+	slot:ClearAllPoints()
+	slot:SetPoint("TOPLEFT", self.hdr, "TOPLEFT", GapX(D, D.slot), 0)
+	slot:SetPoint("BOTTOMLEFT", self.listArea, "BOTTOMLEFT", GapX(D, D.slot), 0)
+end
+
+-- Moves the non-dragged headers + their row cells toward their targets (exponential easing).
+local function EaseColumns(self, D, a)
+	local settled = true
+	for j = 1, D.nOthers do
+		local o = D.others[j]
+		local diff = o.targetX - o.curX
+		if abs(diff) > 0.35 then
+			o.curX = o.curX + diff * a
+			settled = false
+		else
+			o.curX = o.targetX
+		end
+		PlaceColumn(self, o.key, o.curX)
+	end
+	return settled
+end
+
+function OV:ColumnDragUpdate(elapsed)
+	local D = self.colDrag
+	if not D then
+		-- waiting for the press to become a drag
+		local hb = self.colPress
+		if not hb then
+			if self.colDragDriver then self.colDragDriver:Hide() end
+			return
+		end
+		if not LeftDown() then
+			self.colPress = nil
+			if self.colDragDriver then self.colDragDriver:Hide() end
+			return
+		end
+		if self.hdr.IsVisible and not self.hdr:IsVisible() then
+			self.colPress = nil
+			self.colDragDriver:Hide()
+			return
+		end
+		if abs(self:CursorXInHeader() - (self.colPressX or 0)) >= DRAG_THRESHOLD then
+			self:BeginColumnDrag(hb)
+		end
+		return
+	end
+
+	if self.hdr.IsVisible and not self.hdr:IsVisible() then
+		self:CancelColumnDrag()
+		return
+	end
+	if IsKeyDown and D.phase == "drag" and IsKeyDown("ESCAPE") then
+		self:CancelColumnDrag()
+		return
+	end
+
+	local a = 1 - exp(-EASE_RATE * elapsed)
+	local fl = self.dragFloat
+
+	if D.phase == "drag" then
+		if not LeftDown() then
+			self:DropColumnDrag()
+			return
+		end
+		local cx = self:CursorXInHeader()
+		local tx = cx - D.grabDX
+		local maxX = D.totalW - D.dragW
+		if tx < 0 then tx = 0 elseif tx > maxX then tx = maxX end
+		D.floatTargetX = tx
+		local fa = 1 - exp(-FLOAT_RATE * elapsed)
+		D.floatX = D.floatX + (tx - D.floatX) * fa
+		if abs(tx - D.floatX) < 0.3 then D.floatX = tx end
+		D.lift = D.lift + (3 - D.lift) * fa
+		if fl then
+			fl:ClearAllPoints()
+			fl:SetPoint("TOPLEFT", self.hdr, "TOPLEFT", D.floatX, D.lift)
+		end
+		local s = SlotFor(D, D.floatX + D.dragW / 2)
+		if s ~= D.slot then
+			D.slot = s
+			ComputeTargets(D)
+			self:UpdateDropSlot()
+		end
+		EaseColumns(self, D, a)
+		return
+	end
+
+	-- settle: floating header glides into its final slot, then everything snaps back to static anchors
+	D.settleT = (D.settleT or 0) + elapsed
+	local gx = GapX(D, D.slot)
+	D.floatX = D.floatX + (gx - D.floatX) * a
+	D.lift = D.lift + (0 - D.lift) * a
+	if fl then
+		fl:ClearAllPoints()
+		fl:SetPoint("TOPLEFT", self.hdr, "TOPLEFT", D.floatX, D.lift)
+	end
+	local settled = EaseColumns(self, D, a)
+	if (D.settleT >= SETTLE_TIME and settled and abs(gx - D.floatX) < 0.6) or D.settleT >= SETTLE_MAX then
+		self:FinishColumnDrag()
+	end
+end
+
+-- Mouse released over the header (OnMouseUp). The driver also catches releases elsewhere.
+function OV:ColumnRelease(hb, button)
+	if button ~= "LeftButton" then
+		if button == "RightButton" and self.colDrag then self:CancelColumnDrag() end
+		return
+	end
+	if self.colDrag and self.colDrag.phase == "drag" then
+		self:DropColumnDrag()
+	elseif self.colPress then
+		self.colPress = nil
+		if self.colDragDriver then self.colDragDriver:Hide() end
+	end
+end
+
+function OV:DropColumnDrag()
+	local D = self.colDrag
+	if not D or D.phase ~= "drag" then return end
+	D.phase = "settle"
+	D.settleT = 0
+	self.dragClickSuppress = true
+	local key = D.key
+	-- beforeKey = the visible column that should follow the dragged one (nil = end)
+	local beforeKey = (D.slot < D.nOthers) and D.others[D.slot + 1].key or nil
+	self.colDragInternal = true
+	if D.slot ~= D.origSlot and beforeKey ~= key then
 		NS.MoveMarketColumnBefore(key, beforeKey)
 	end
+	-- final layout for the new order (LayoutColumns is skipped while colDragInternal)
+	self:LayoutColumns()
+	self.colDragInternal = nil
+	local L = self.colLayout
+	if L then
+		for j = 1, D.nOthers do
+			local o = D.others[j]
+			if L.xOf[o.key] then o.targetX = L.xOf[o.key] end
+		end
+		-- the gap after the drop is where the dragged column landed
+		if L.xOf[key] then
+			local s = 0
+			for j = 1, D.nOthers do if L.xOf[D.others[j].key] < L.xOf[key] then s = s + 1 end end
+			D.slot = s
+		end
+	end
+	if D.hb then D.hb:SetAlpha(0.22) end
+	self:UpdateDropSlot()
+end
+
+function OV:FinishColumnDrag()
+	local D = self.colDrag
+	self.colDrag = nil
+	self.dragKey = nil
+	self.dragHeader = nil
+	if self.dragFloat then self.dragFloat:Hide() end
+	if self.dropSlot then self.dropSlot:Hide() end
+	if self.dropLine then self.dropLine:Hide() end
+	if self.colDragDriver then self.colDragDriver:Hide() end
+	if D and D.hb then D.hb:SetAlpha(1) end
+	for _, h in ipairs(self.colHeaders or {}) do h:SetAlpha(1) end
 	self:ApplyColumnLayout()
 end
+
+-- Immediate cancel (window hidden, Escape, right-click, resize): no reorder, no stuck state.
+function OV:CancelColumnDrag()
+	local D = self.colDrag
+	self.colPress = nil
+	if not D then
+		if self.colDragDriver then self.colDragDriver:Hide() end
+		return
+	end
+	if D.phase == "drag" then self.dragClickSuppress = true end
+	self.colDrag = nil
+	self.dragKey = nil
+	self.dragHeader = nil
+	if self.dragFloat then self.dragFloat:Hide() end
+	if self.dropSlot then self.dropSlot:Hide() end
+	if self.dropLine then self.dropLine:Hide() end
+	if self.colDragDriver then self.colDragDriver:Hide() end
+	for _, h in ipairs(self.colHeaders or {}) do h:SetAlpha(1) end
+	self:LayoutColumns()
+end
+
+-- True (once) if the click that just happened ended a drag, so it must not sort.
+function OV:ConsumeDragClick(hb)
+	if self.colPress == hb then return false end -- this press never became a drag (plain click)
+	if self.dragClickSuppress then
+		self.dragClickSuppress = nil
+		return true
+	end
+	return false
+end
+
+-- Back-compat wrappers for the old drag API.
+function OV:StartColumnDrag(hb) self:ColumnPress(hb, "LeftButton") end
+function OV:StopColumnDrag() if self.colDrag then self:DropColumnDrag() end end
+function OV:UpdateDropLine() self:UpdateDropSlot() end
 
 -- ---------------------------------------------------------------------------
 -- Columns menu: checkbox to show/hide, < > to move, Reset Default.
@@ -1255,9 +1634,10 @@ function OV:UpdateFavButton()
 	if not b then return end
 	local n = NS.GetFavoriteCount()
 	b.text:SetText("Favorites (" .. n .. ")")
-	b:SetWidth(math.max(52, (b.text:GetStringWidth() or 60) + 20 + 16))
+	b:SetWidth(math.max(52, (b.text:GetStringWidth() or 60) + 20 + 8 + (b.umTab and 4 or 0)))
 	b:SetActive(NS.db.favOnly and true or false)
 	NS.PaintStar(b.star, NS.db.favOnly or n > 0, false)
+	if b.umTab and self.LayoutToolbar then self:LayoutToolbar() end
 	end
 
 	function OV:Refresh()
@@ -1475,6 +1855,39 @@ function OV:ClearSearch()
 	self.searchText = ""
 end
 
+-- v1.0.2: Bubble Chart click -> select the item in the Market Grid list and scroll to its row.
+-- Current view / category / search / favorites filters are kept when the item is already listed;
+-- only filters that hide it are cleared (keeping the current sort order).
+function OV:SelectItemInList(it)
+	if not it then return false end
+	local function find()
+		for _, row in ipairs(self.filtered or {}) do
+			if SameItem(row, it) or row.id == it.id then return row end
+		end
+		return nil
+	end
+	self.selectedItem = it
+	self.userCleared = false
+	if NS.UI and NS.UI.frame and NS.db.activeTab ~= "overview" then NS.UI:ShowTab("overview") end
+	self:RefreshRows()
+	local row = find()
+	if not row then
+		NS.db.subView = "all"
+		NS.db.category = "all"
+		NS.db.favOnly = false
+		self:ClearSearch()
+		self.selectedItem = it
+		self:Refresh()
+		row = find()
+	end
+	if row then self.selectedItem = row end
+	self:ScrollToItem(self.selectedItem)
+	self:UpdateDetail()
+	self:RenderVisibleRows()
+	self:UpdateTileSelection()
+	return row ~= nil
+end
+
 -- Top summary cards: jump straight to the card's item.
 --   biggest                       -> All Markets, Gold/Day desc
 --   cheap / dear / selling        -> that filter
@@ -1622,4 +2035,136 @@ function OV:UpdateDetail()
 	self.detChart:SetData(points, it.weekMed, it.pct, info)
 	self:UpdateDetailStar()
 
+end
+
+-- ---------------------------------------------------------------------------
+-- v1.0.2: professional toolbar. View tabs (incl. Favorites) as one connected strip on a
+-- bottom divider; category sub-tabs as low-profile connected tabs; utilities flush right.
+-- ---------------------------------------------------------------------------
+local function StyleTab(b, sub)
+	if not b or b.umTab then return end
+	b.umTab = true
+	if b.SetBackdropColor then b:SetBackdropColor(0, 0, 0, 0) end
+	if b.SetBackdropBorderColor then b:SetBackdropBorderColor(0, 0, 0, 0) end
+	local fill = b:CreateTexture(nil, "BACKGROUND")
+	fill:SetPoint("TOPLEFT", 0, 0)
+	fill:SetPoint("BOTTOMRIGHT", 0, 1)
+	b.tabFill = fill
+	local under = b:CreateTexture(nil, "OVERLAY")
+	under:SetHeight(2)
+	under:SetPoint("BOTTOMLEFT", 0, 0)
+	under:SetPoint("BOTTOMRIGHT", 0, 0)
+	under:SetColorTexture(C.gold[1], C.gold[2], C.gold[3], 1)
+	b.tabUnderline = under
+	if not sub then
+		local top = b:CreateTexture(nil, "OVERLAY")
+		top:SetHeight(1)
+		top:SetPoint("TOPLEFT", 1, 0)
+		top:SetPoint("TOPRIGHT", -1, 0)
+		top:SetColorTexture(C.gold[1], C.gold[2], C.gold[3], 0.55)
+		b.tabTop = top
+		-- thin separator between neighbouring tabs
+		local sep = b:CreateTexture(nil, "ARTWORK")
+		sep:SetWidth(1)
+		sep:SetPoint("TOPRIGHT", 0, -6)
+		sep:SetPoint("BOTTOMRIGHT", 0, 6)
+		sep:SetColorTexture(C.lineMed[1], C.lineMed[2], C.lineMed[3], 0.55)
+		b.tabSep = sep
+	end
+	b:SetScript("OnEnter", function(self)
+		if not self.active then
+			self.tabFill:SetColorTexture(C.gold[1], C.gold[2], C.gold[3], 0.06)
+			self.text:SetTextColor(unpack(C.text))
+		end
+		if self.umTip then self.umTip(self) end
+	end)
+	b:SetScript("OnLeave", function(self)
+		self:SetActive(self.active)
+		if GameTooltip then GameTooltip:Hide() end
+	end)
+	function b:SetActive(active)
+		self.active = active and true or false
+		if self.SetBackdropColor then self:SetBackdropColor(0, 0, 0, 0) end
+		if self.SetBackdropBorderColor then self:SetBackdropBorderColor(0, 0, 0, 0) end
+		if self.active then
+			self.tabFill:SetColorTexture(0.22, 0.17, 0.10, sub and 0.55 or 0.85)
+			self.tabUnderline:Show()
+			if self.tabTop then self.tabTop:Show() end
+			self.text:SetTextColor(unpack(C.gold))
+		else
+			self.tabFill:SetColorTexture(0, 0, 0, 0)
+			self.tabUnderline:Hide()
+			if self.tabTop then self.tabTop:Hide() end
+			self.text:SetTextColor(unpack(sub and C.textMuted or C.textDim))
+		end
+	end
+	b:SetActive(b.active)
+end
+
+function OV:LayoutToolbar()
+	if not self.bar1 or not self.subButtons then return end
+	local px = 0
+	for _, sv in ipairs(SUB_VIEWS) do
+		local b = self.subButtons[sv.id]
+		if b then
+			b:ClearAllPoints()
+			b:SetPoint("LEFT", px, 0)
+			px = px + b:GetWidth()
+		end
+	end
+	local fb = self.favBtn
+	if fb then
+		fb:ClearAllPoints()
+		fb:SetPoint("LEFT", px, 0)
+		if fb.tabSep then fb.tabSep:Hide() end
+	end
+end
+
+function OV:StyleToolbarTabs()
+	for _, sv in ipairs(SUB_VIEWS) do
+		local b = self.subButtons[sv.id]
+		if b then
+			StyleTab(b, false)
+			b:SetHeight(26)
+			b:SetWidth((b.text:GetStringWidth() or 50) + 16)
+		end
+	end
+	local fb = self.favBtn
+	if fb then
+		-- keep the Favorites tooltip on hover after restyling
+		StyleTab(fb, false)
+		fb.umTip = function(self)
+			if not GameTooltip then return end
+			GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+			GameTooltip:SetText("Favorites", 1, 0.82, 0.1)
+			GameTooltip:AddLine(NS.db.favOnly and "Showing only your favorite items. Click to show all." or "Show only your favorite items.", 0.8, 0.75, 0.65, true)
+			GameTooltip:AddLine("Click the star on any row to add or remove a favorite.", 0.6, 0.55, 0.45, true)
+			GameTooltip:Show()
+		end
+		fb:SetHeight(26)
+	end
+	for _, cat in ipairs(NS.CATEGORIES) do
+		local b = self.catButtons[cat.id]
+		if b then
+			StyleTab(b, true)
+			b:SetWidth((b.text:GetStringWidth() or 30) + 16)
+		end
+	end
+	local cx = 0
+	for _, cat in ipairs(NS.CATEGORIES) do
+		local b = self.catButtons[cat.id]
+		if b then
+			b:ClearAllPoints()
+			b:SetPoint("LEFT", cx, 0)
+			cx = cx + b:GetWidth()
+		end
+	end
+	-- Columns: compact quiet utility button
+	local cb = self.colBtn
+	if cb then
+		cb:SetHeight(22)
+		cb:SetWidth(max(62, (cb.text:GetStringWidth() or 44) + 18))
+	end
+	self:UpdateFavButton()
+	self:LayoutToolbar()
 end

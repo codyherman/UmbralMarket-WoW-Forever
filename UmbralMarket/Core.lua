@@ -460,11 +460,159 @@ function NS.Print(msg)
 	end
 end
 
+-- ---------------------------------------------------------------------------
+-- v1.0.2: Known recipes per character (Cooldowns & Crafts "Known / Not Known" filter).
+-- UmbralMarketDB.knownCrafts[charKey] = { scannedProfs = { [prof] = true }, profs = { [prof] = { ids = {}, names = {} } } }
+-- Each profession's entry is rebuilt from the open profession window, so unlearned recipes drop out again.
+-- ---------------------------------------------------------------------------
+local function CharKey()
+	local n = (UnitName and UnitName("player")) or "Player"
+	local realm = (GetRealmName and GetRealmName()) or ""
+	return tostring(n) .. "-" .. tostring(realm)
+end
+NS.KnownCharKey = CharKey
+
+local function KnownStore(create)
+	local db = NS.db
+	if type(db) ~= "table" then return nil end
+	if type(db.knownCrafts) ~= "table" then
+		if not create then return nil end
+		db.knownCrafts = {}
+	end
+	local key = CharKey()
+	local st = db.knownCrafts[key]
+	if type(st) ~= "table" then
+		if not create then return nil end
+		st = {}
+		db.knownCrafts[key] = st
+	end
+	if type(st.scannedProfs) ~= "table" then st.scannedProfs = {} end
+	if type(st.profs) ~= "table" then st.profs = {} end
+	return st
+end
+NS.GetKnownStore = KnownStore
+
+local function ItemIDFromLink(link)
+	if type(link) ~= "string" then return nil end
+	return tonumber(link:match("item:(%d+)"))
+end
+
+local function StoreProf(prof, ids, names)
+	local st = KnownStore(true)
+	if not st or not prof or prof == "" then return false end
+	st.profs[prof] = { ids = ids, names = names }
+	st.scannedProfs[prof] = true
+	return true
+end
+
+-- Reads the open trade-skill window (Alchemy, Tailoring, ...).
+function NS.ScanTradeSkills()
+	if type(GetNumTradeSkills) ~= "function" or type(GetTradeSkillInfo) ~= "function" then return false end
+	local okN, n = pcall(GetNumTradeSkills)
+	if not okN or type(n) ~= "number" or n <= 0 then return false end
+	local prof
+	if type(GetTradeSkillLine) == "function" then
+		local ok, line = pcall(GetTradeSkillLine)
+		if ok then prof = line end
+	end
+	if type(prof) ~= "string" or prof == "" or prof == "UNKNOWN" then return false end
+	local ids, names = {}, {}
+	for i = 1, n do
+		local ok, skillName, skillType = pcall(GetTradeSkillInfo, i)
+		if ok and skillType and skillType ~= "header" then
+			if type(skillName) == "string" and skillName ~= "" then names[skillName:lower()] = true end
+			if type(GetTradeSkillItemLink) == "function" then
+				local okL, link = pcall(GetTradeSkillItemLink, i)
+				local id = okL and ItemIDFromLink(link) or nil
+				if id then ids[id] = true end
+			end
+		end
+	end
+	return StoreProf(prof, ids, names)
+end
+
+-- Reads the open Craft window (Classic Enchanting uses the Craft API).
+function NS.ScanCrafts()
+	if type(GetNumCrafts) ~= "function" or type(GetCraftInfo) ~= "function" then return false end
+	local okN, n = pcall(GetNumCrafts)
+	if not okN or type(n) ~= "number" or n <= 0 then return false end
+	local prof
+	if type(GetCraftDisplaySkillLine) == "function" then
+		local ok, line = pcall(GetCraftDisplaySkillLine)
+		if ok then prof = line end
+	end
+	if type(prof) ~= "string" or prof == "" or prof == "UNKNOWN" then return false end
+	local ids, names = {}, {}
+	for i = 1, n do
+		local ok, craftName, _, craftType = pcall(GetCraftInfo, i)
+		if ok and craftType and craftType ~= "header" then
+			if type(craftName) == "string" and craftName ~= "" then names[craftName:lower()] = true end
+			if type(GetCraftItemLink) == "function" then
+				local okL, link = pcall(GetCraftItemLink, i)
+				local id = okL and ItemIDFromLink(link) or nil
+				if id then ids[id] = true end
+			end
+		end
+	end
+	return StoreProf(prof, ids, names)
+end
+
+local function ProfEntry(prof)
+	local st = KnownStore(false)
+	if not st or not prof then return nil end
+	if not st.scannedProfs[prof] then return nil end
+	return st.profs[prof] or { ids = {}, names = {} }
+end
+
+function NS.IsProfScanned(prof)
+	return ProfEntry(prof) ~= nil
+end
+
+function NS.HasAnyScannedProf()
+	local st = KnownStore(false)
+	if not st then return false end
+	for _, v in pairs(st.scannedProfs) do if v then return true end end
+	return false
+end
+
+-- true = known, false = not known, nil = that profession has not been scanned on this character yet.
+-- row: a Cooldowns & Crafts row (id = product itemID, name = recipe name, prodName = product name).
+function NS.IsCraftKnown(row)
+	if not row then return nil end
+	local prof = (row.prof and row.prof ~= "") and row.prof or "Other"
+	local e = ProfEntry(prof)
+	if not e then return nil end
+	local ids, names = e.ids or {}, e.names or {}
+	if row.id and ids[row.id] then return true end
+	if row.recipeId and ids[row.recipeId] then return true end
+	if row.name and names[row.name:lower()] then return true end
+	if row.prodName and names[row.prodName:lower()] then return true end
+	return false
+end
+
+local function AfterKnownScan(changed)
+	if not changed then return end
+	local CT = NS.CraftsTab
+	if CT and CT.frame and CT.frame.IsShown and CT.frame:IsShown() and CT.Refresh then
+		CT:Refresh(true)
+	end
+end
+
 if CreateFrame then
 	local boot = CreateFrame("Frame")
 	boot:RegisterEvent("ADDON_LOADED")
 	boot:RegisterEvent("PLAYER_LOGIN")
+	for _, ev in ipairs({ "TRADE_SKILL_SHOW", "TRADE_SKILL_UPDATE", "CRAFT_SHOW", "CRAFT_UPDATE" }) do
+		pcall(boot.RegisterEvent, boot, ev)
+	end
 	boot:SetScript("OnEvent", function(_, event, arg1)
+		if event == "TRADE_SKILL_SHOW" or event == "TRADE_SKILL_UPDATE" then
+			if NS.db then AfterKnownScan(NS.ScanTradeSkills()) end
+			return
+		elseif event == "CRAFT_SHOW" or event == "CRAFT_UPDATE" then
+			if NS.db then AfterKnownScan(NS.ScanCrafts()) end
+			return
+		end
 		if event == "ADDON_LOADED" and arg1 == ADDON_NAME then
 			if type(UmbralMarketDB) ~= "table" then UmbralMarketDB = {} end
 			ApplyDefaults(UmbralMarketDB, DEFAULTS)
