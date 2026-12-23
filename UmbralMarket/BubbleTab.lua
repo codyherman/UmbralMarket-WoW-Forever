@@ -1,5 +1,5 @@
 -- BubbleTab: Interactive WoW Lua Scatter / Bubble Chart
--- X = % vs 7-Day Week Mark (green cheap left, red dear right), Y = Gold/Day (log scale), Size = Sold/Day.
+-- X = % vs 7-Day Week Mark (red cheap/down left, green dear/up right), Y = Gold/Day (log scale), Size = Sold/Day.
 local _, NS = ...
 local BB = {}
 NS.BubbleTab = BB
@@ -76,7 +76,7 @@ function BB:Create(parent)
 	T.SkinPanel(legend, false)
 	local legTxt = legend:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
 	legTxt:SetPoint("LEFT", 12, 0)
-	legTxt:SetText("|cff4fd18bGreen Bubbles|r = Cheap vs 7d Week Mark   |   |cfff07a62Red Bubbles|r = Dear vs 7d Week Mark   |   |cfff3c95fBubble Size|r = Sold/Day   |   |cff978a73Click any bubble to inspect|r")
+	legTxt:SetText("|cfff07a62Red Bubbles|r = Cheap vs 7d Week Mark (down)   |   |cff4fd18bGreen Bubbles|r = Dear vs 7d Week Mark (up)   |   |cfff3c95fBubble Size|r = Sold/Day   |   |cff978a73Click any bubble to inspect|r")
 	self.countTxt = legend:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
 	self.countTxt:SetPoint("RIGHT", -12, 0)
 	self.countTxt:SetTextColor(unpack(C.bronze))
@@ -96,11 +96,11 @@ function BB:Create(parent)
 	-- Zone headers
 	local buyZone = plotBox:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
 	buyZone:SetPoint("TOPLEFT", plot, "TOPLEFT", 6, 18)
-	buyZone:SetText("|cff4fd18b<< BUY ZONE (CHEAP VS 7D)|r")
+	buyZone:SetText("|cfff07a62<< BUY ZONE (CHEAP VS 7D)|r")
 
 	local sellZone = plotBox:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
 	sellZone:SetPoint("TOPRIGHT", plot, "TOPRIGHT", -6, 18)
-	sellZone:SetText("|cfff07a62SELL ZONE (DEAR VS 7D) >>|r")
+	sellZone:SetText("|cff4fd18bSELL ZONE (DEAR VS 7D) >>|r")
 
 	local xTitle = plotBox:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
 	xTitle:SetPoint("BOTTOM", plot, "BOTTOM", 0, -28)

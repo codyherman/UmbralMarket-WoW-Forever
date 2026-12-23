@@ -1,7 +1,7 @@
 -- Core namespace, Umbral Market bronze-and-gold palette, formatters, SavedVariables, and slash commands.
 local ADDON_NAME, NS = ...
 NS.name = ADDON_NAME
-NS.version = "1.0.0"
+NS.version = "1.0.1"
 
 local floor, abs, max, min = math.floor, math.abs, math.max, math.min
 
@@ -32,11 +32,11 @@ NS.C = {
 	silver    = { 0.788, 0.816, 0.847, 1.00 }, -- #c9d0d8
 	copper    = { 0.867, 0.561, 0.353, 1.00 }, -- #dd8f5a
 
-	cheap     = { 0.310, 0.820, 0.545, 1.00 }, -- #4fd18b green below week mark
-	cheapBg   = { 0.310, 0.820, 0.545, 0.14 },
+	cheap     = { 0.941, 0.478, 0.384, 1.00 }, -- #f07a62 red: price DOWN / below week mark (stock colors: down = red)
+	cheapBg   = { 0.941, 0.478, 0.384, 0.14 },
 	fallBlue  = { 0.373, 0.725, 0.933, 1.00 }, -- #5fb9ee
-	dear      = { 0.941, 0.478, 0.384, 1.00 }, -- #f07a62 coral/red above week mark
-	dearBg    = { 0.941, 0.478, 0.384, 0.14 },
+	dear      = { 0.310, 0.820, 0.545, 1.00 }, -- #4fd18b green: price UP / above week mark (stock colors: up = green)
+	dearBg    = { 0.310, 0.820, 0.545, 0.14 },
 	urgent    = { 0.941, 0.350, 0.280, 1.00 },
 	flat      = { 0.592, 0.541, 0.451, 1.00 },
 }
@@ -158,10 +158,10 @@ function NS.FormatPct(pct, withArrow)
 		return "|cff978a730%|r"
 	elseif p < 0 then
 		local arrow = withArrow and "v " or ""
-		return string.format("|cff4fd18b%s-%.1f%%|r", arrow, abs(p))
+		return string.format("|cfff07a62%s-%.1f%%|r", arrow, abs(p))
 	else
 		local arrow = withArrow and "^ " or ""
-		return string.format("|cfff07a62%s+%.1f%%|r", arrow, p)
+		return string.format("|cff4fd18b%s+%.1f%%|r", arrow, p)
 	end
 end
 
@@ -180,6 +180,99 @@ end
 function NS.QualityName(name, q)
 	local hex = NS.QUALITY_HEX[q or 1] or "f1eadc"
 	return "|cff" .. hex .. (name or "Unknown") .. "|r"
+end
+
+-- Favorites: account-wide set of pinned items, keyed by numeric itemID (value true).
+-- Craft / cooldown rows share the product item's id, so starring a recipe pins its product everywhere.
+NS.STAR_TEXTURE = "Interface\\TargetingFrame\\UI-RaidTargetingIcon_1"
+
+local function FavKey(itemID)
+	local n = tonumber(itemID)
+	if not n or n <= 0 then return nil end
+	return floor(n)
+end
+
+local function FavTable()
+	local db = NS.db
+	if type(db) ~= "table" then
+		if type(UmbralMarketDB) ~= "table" then UmbralMarketDB = {} end
+		db = UmbralMarketDB
+		NS.db = db
+	end
+	if type(db.favorites) ~= "table" then db.favorites = {} end
+	return db.favorites
+end
+NS.GetFavoritesTable = FavTable
+
+-- Coerce string / odd keys to numbers and drop anything that isn't truthy.
+function NS.NormalizeFavorites()
+	local fav = FavTable()
+	local fixed = {}
+	for k, v in pairs(fav) do
+		local n = FavKey(k)
+		if n and v then fixed[n] = true end
+	end
+	for k in pairs(fav) do fav[k] = nil end
+	for k, v in pairs(fixed) do fav[k] = v end
+	return fav
+end
+
+function NS.IsFavorite(itemID)
+	local n = FavKey(itemID)
+	if not n then return false end
+	return FavTable()[n] == true
+end
+
+-- Sets (or clears) a favorite. Returns the new state (true = favorited).
+function NS.SetFavorite(itemID, on)
+	local n = FavKey(itemID)
+	if not n then return false end
+	FavTable()[n] = on and true or nil
+	NS.NotifyFavoritesChanged(n)
+	return on and true or false
+end
+
+-- Flips a favorite. Returns the new state (true = now favorited).
+function NS.ToggleFavorite(itemID)
+	local n = FavKey(itemID)
+	if not n then return false end
+	return NS.SetFavorite(n, not NS.IsFavorite(n))
+end
+
+function NS.GetFavoriteCount()
+	local c = 0
+	for _, v in pairs(FavTable()) do
+		if v then c = c + 1 end
+	end
+	return c
+end
+
+-- Views register here so row stars, detail stars and the Favorites count refresh right after a toggle.
+NS.favListeners = NS.favListeners or {}
+function NS.RegisterFavoritesListener(fn)
+	if type(fn) == "function" then NS.favListeners[#NS.favListeners + 1] = fn end
+end
+
+function NS.NotifyFavoritesChanged(itemID)
+	for _, fn in ipairs(NS.favListeners) do
+		pcall(fn, itemID)
+	end
+end
+
+-- Shared star look: gold star when favorited, dim grey star otherwise, brighter on hover.
+function NS.PaintStar(tex, fav, hover)
+	if not tex then return end
+	if fav then
+		if tex.SetDesaturated then tex:SetDesaturated(false) end
+		tex:SetVertexColor(1, 0.85, 0.10, hover and 1 or 0.95)
+	else
+		if tex.SetDesaturated then tex:SetDesaturated(true) end
+		if hover then
+			tex:SetVertexColor(0.95, 0.82, 0.45, 0.85)
+		else
+			tex:SetVertexColor(0.45, 0.45, 0.45, 0.35)
+		end
+	end
 end
 
 local DEFAULTS = {
@@ -209,6 +302,17 @@ local DEFAULTS = {
 	bubbleMinGpd = 200000,
 	bubbleCat = "all",
 	chartRange = "7d",
+	favorites = {},
+	favOnly = false,
+	craftProf = "all",
+	craftKind = "all",
+	craftSortKey = "profit",
+	craftSortAsc = false,
+	-- v1.0.1: Market Grid column order + visibility (Item is always visible)
+	marketColumns = {
+		order = { "rank", "item", "price", "week", "spark", "gpd", "spd", "sr", "stock" },
+		hidden = {},
+	},
 }
 
 local function ApplyDefaults(dst, src)
@@ -222,11 +326,129 @@ local function ApplyDefaults(dst, src)
 	end
 end
 
+-- ---------------------------------------------------------------------------
+-- Market Grid column layout: order + visibility, saved in UmbralMarketDB.marketColumns.
+-- ---------------------------------------------------------------------------
+NS.MARKET_COL_DEFAULT_ORDER = { "rank", "item", "price", "week", "spark", "gpd", "spd", "sr", "stock" }
+NS.MARKET_COL_LOCKED = { item = true } -- Item can be moved but never hidden
+
+local MARKET_COL_KNOWN = {}
+for _, k in ipairs(NS.MARKET_COL_DEFAULT_ORDER) do MARKET_COL_KNOWN[k] = true end
+
+-- Repairs saved settings: drops unknown/duplicate keys, appends missing columns in default order,
+-- and makes sure Item is visible.
+function NS.NormalizeMarketColumns()
+	local db = NS.db
+	if type(db) ~= "table" then return end
+	if type(db.marketColumns) ~= "table" then db.marketColumns = {} end
+	local mc = db.marketColumns
+	local order, seen = {}, {}
+	if type(mc.order) == "table" then
+		for i = 1, #mc.order do
+			local k = mc.order[i]
+			if type(k) == "string" and MARKET_COL_KNOWN[k] and not seen[k] then
+				seen[k] = true
+				order[#order + 1] = k
+			end
+		end
+	end
+	for _, k in ipairs(NS.MARKET_COL_DEFAULT_ORDER) do
+		if not seen[k] then order[#order + 1] = k end
+	end
+	mc.order = order
+	local hidden = {}
+	if type(mc.hidden) == "table" then
+		for k, v in pairs(mc.hidden) do
+			if MARKET_COL_KNOWN[k] and v and not NS.MARKET_COL_LOCKED[k] then hidden[k] = true end
+		end
+	end
+	mc.hidden = hidden
+	return mc
+end
+
+local function MC()
+	local db = NS.db
+	if type(db) ~= "table" then return nil end
+	local mc = db.marketColumns
+	if type(mc) ~= "table" or type(mc.order) ~= "table" or type(mc.hidden) ~= "table" or #mc.order ~= #NS.MARKET_COL_DEFAULT_ORDER then
+		mc = NS.NormalizeMarketColumns()
+	end
+	return mc
+end
+
+function NS.GetMarketColumnOrder()
+	local mc = MC()
+	return mc and mc.order or NS.MARKET_COL_DEFAULT_ORDER
+end
+
+function NS.IsMarketColumnVisible(key)
+	local mc = MC()
+	if not mc then return true end
+	return not mc.hidden[key]
+end
+
+function NS.GetVisibleMarketColumns()
+	local out = {}
+	for _, k in ipairs(NS.GetMarketColumnOrder()) do
+		if NS.IsMarketColumnVisible(k) then out[#out + 1] = k end
+	end
+	return out
+end
+
+function NS.SetMarketColumnVisible(key, visible)
+	local mc = MC()
+	if not mc or not MARKET_COL_KNOWN[key] then return false end
+	if NS.MARKET_COL_LOCKED[key] then visible = true end
+	mc.hidden[key] = (not visible) and true or nil
+	return true
+end
+
+local function IndexOf(order, key)
+	for i, k in ipairs(order) do if k == key then return i end end
+	return nil
+end
+
+-- Moves a column one slot left (-1) or right (+1) in the full order.
+function NS.MoveMarketColumn(key, dir)
+	local mc = MC()
+	if not mc then return false end
+	local order = mc.order
+	local i = IndexOf(order, key)
+	local j = i and (i + (dir < 0 and -1 or 1))
+	if not i or not j or j < 1 or j > #order then return false end
+	order[i], order[j] = order[j], order[i]
+	return true
+end
+
+-- Moves a column so it sits right before `beforeKey` (or at the end when beforeKey is nil).
+function NS.MoveMarketColumnBefore(key, beforeKey)
+	local mc = MC()
+	if not mc or not MARKET_COL_KNOWN[key] or key == beforeKey then return false end
+	local order = mc.order
+	local i = IndexOf(order, key)
+	if not i then return false end
+	if beforeKey ~= nil and not IndexOf(order, beforeKey) then return false end
+	table.remove(order, i)
+	local pos = beforeKey and IndexOf(order, beforeKey) or (#order + 1)
+	table.insert(order, pos, key)
+	return true
+end
+
+function NS.ResetMarketColumns()
+	local db = NS.db
+	if type(db) ~= "table" then return end
+	local order = {}
+	for i, k in ipairs(NS.MARKET_COL_DEFAULT_ORDER) do order[i] = k end
+	db.marketColumns = { order = order, hidden = {} }
+end
+
 function NS.ResetLayout()
 	NS.db.windowSize = { DEFAULTS.windowSize[1], DEFAULTS.windowSize[2] }
 	NS.db.windowPos = nil
 	NS.db.colWidths = {}
 	for k, v in pairs(DEFAULTS.colWidths) do NS.db.colWidths[k] = v end
+	NS.ResetMarketColumns()
+	if NS.OverviewTab and NS.OverviewTab.RefreshColumnsMenu then NS.OverviewTab:RefreshColumnsMenu() end
 	if NS.UI and NS.UI.ApplyResetLayout then
 		NS.UI:ApplyResetLayout()
 	end
@@ -247,6 +469,13 @@ if CreateFrame then
 			if type(UmbralMarketDB) ~= "table" then UmbralMarketDB = {} end
 			ApplyDefaults(UmbralMarketDB, DEFAULTS)
 			NS.db = UmbralMarketDB
+			NS.NormalizeFavorites()
+			NS.NormalizeMarketColumns()
+			-- v1.0.1: Cooldowns & Crafts moved from an Overview pill to its own tab
+			if UmbralMarketDB.subView == "cooldowns" then
+				UmbralMarketDB.subView = "all"
+				UmbralMarketDB.activeTab = "crafts"
+			end
 			if NS.Engine and NS.Engine.Build then
 				NS.Engine:Build()
 			end
@@ -289,14 +518,17 @@ if CreateFrame then
 				NS.UI:ShowTab("overview")
 			end
 			return
-		elseif cmd == "cd" or cmd == "cooldowns" then
+		elseif cmd == "cd" or cmd == "cooldowns" or cmd == "crafts" then
+			if NS.UI then NS.UI:ShowTab("crafts") end
+			return
+		elseif cmd == "favorites" or cmd == "fav" or cmd == "favs" then
 			if NS.UI then
-				NS.db.subView = "cooldowns"
+				NS.db.favOnly = not NS.db.favOnly
 				NS.UI:ShowTab("overview")
 			end
 			return
 		elseif cmd == "help" then
-			NS.Print("Commands: /um (toggle), /um cheap | dear | low | cd | bubble | raid | reset")
+			NS.Print("Commands: /um (toggle), /um cheap | dear | low | cd | crafts | favorites | bubble | raid | reset")
 			return
 		end
 		if NS.UI then NS.UI:Toggle() end
@@ -304,4 +536,6 @@ if CreateFrame then
 else
 	NS.db = {}
 	ApplyDefaults(NS.db, DEFAULTS)
+	NS.NormalizeFavorites()
+	NS.NormalizeMarketColumns()
 end

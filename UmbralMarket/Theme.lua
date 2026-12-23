@@ -285,11 +285,11 @@ function T.CreateBadge(parent, w, h)
 			self:SetBackdropColor(0.12, 0.10, 0.08, 0.6)
 			self:SetBackdropBorderColor(C.bronze[1], C.bronze[2], C.bronze[3], 0.25)
 		elseif p < 0 then
-			self.text:SetText(string.format("|cff4fd18bv -%.1f%%|r", math.abs(p)))
+			self.text:SetText(string.format("|cfff07a62v -%.1f%%|r", math.abs(p)))
 			self:SetBackdropColor(C.cheapBg[1], C.cheapBg[2], C.cheapBg[3], 0.16)
 			self:SetBackdropBorderColor(C.cheap[1], C.cheap[2], C.cheap[3], 0.45)
 		else
-			self.text:SetText(string.format("|cfff07a62^ +%.1f%%|r", p))
+			self.text:SetText(string.format("|cff4fd18b^ +%.1f%%|r", p))
 			self:SetBackdropColor(C.dearBg[1], C.dearBg[2], C.dearBg[3], 0.16)
 			self:SetBackdropBorderColor(C.dear[1], C.dear[2], C.dear[3], 0.45)
 		end

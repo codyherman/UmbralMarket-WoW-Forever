@@ -80,6 +80,7 @@ function UI:Create()
 	local tabDefs = {
 		{ id = "overview", label = "Market Grid" },
 		{ id = "bubble",   label = "Bubble Chart" },
+		{ id = "crafts",   label = "Cooldowns & Crafts" },
 		{ id = "raid",     label = "Raid Guide" },
 	}
 	self.tabBtns = {}
@@ -151,6 +152,7 @@ function UI:Create()
 	self.tabs = {
 		overview = NS.OverviewTab:Create(content),
 		bubble   = NS.BubbleTab:Create(content),
+		crafts   = NS.CraftsTab:Create(content),
 		raid     = NS.RaidTab:Create(content),
 	}
 
@@ -202,6 +204,7 @@ function UI:ShowTab(tabId)
 	if not self.frame then self:Create() end
 	if not NS.Engine.ready then NS.Engine:Build() end
 	tabId = tabId or NS.db.activeTab or "overview"
+	if not self.tabs[tabId] then tabId = "overview" end
 	NS.db.activeTab = tabId
 
 	for id, b in pairs(self.tabBtns) do b:SetActive(id == tabId) end
@@ -212,6 +215,7 @@ function UI:ShowTab(tabId)
 
 	if tabId == "overview" then NS.OverviewTab:Refresh()
 	elseif tabId == "bubble" then NS.BubbleTab:Refresh()
+	elseif tabId == "crafts" then NS.CraftsTab:Refresh()
 	elseif tabId == "raid" then NS.RaidTab:Refresh() end
 end
 

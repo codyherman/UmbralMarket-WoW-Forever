@@ -99,7 +99,7 @@ function S.CreateMini(parent, w, h)
 			end
 		end
 
-		-- Color: green below week mark, coral/red above week mark, muted bronze if flat
+		-- Color: green above week mark (up), red below week mark (down), muted bronze if flat
 		local col = C.flat
 		if pct and pct <= -0.02 then
 			col = C.cheap
