@@ -185,7 +185,7 @@ if (-not $Force -and (Test-Path $StampFile) -and (Test-Path $OutFile)) {
     } catch { }
 }
 
-$UA = 'UmbralMarketAddon/1.0 (+CodyHarmon)'
+$UA = 'UmbralMarketAddon/1.0'
 $Serializer = New-Object System.Web.Script.Serialization.JavaScriptSerializer
 $Serializer.MaxJsonLength = 67108864
 
