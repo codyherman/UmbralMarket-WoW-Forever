@@ -554,6 +554,7 @@ local function HealKnownStore(st)
 	st.healVer = KNOWN_HEAL_VER
 end
 
+local MigrateKnownIds, MarkRecipeLearned, ResolveRecipeId
 local function KnownStore(create)
 	local db = NS.db
 	if type(db) ~= "table" then return nil end
@@ -572,7 +573,10 @@ local function KnownStore(create)
 	if type(st.profs) ~= "table" then st.profs = {} end
 	if type(st.spells) ~= "table" then st.spells = {} end
 	if type(st.noProf) ~= "table" then st.noProf = {} end
+	if type(st.learnedSpells) ~= "table" then st.learnedSpells = {} end
+	if type(st.learnedRecipes) ~= "table" then st.learnedRecipes = {} end
 	HealKnownStore(st)
+	MigrateKnownIds(st)
 	return st
 end
 NS.GetKnownStore = KnownStore
@@ -619,11 +623,18 @@ local function StoreProf(prof, ids, names, spells, found)
 	st.noProf[prof] = nil
 	if spells then
 		for id, v in pairs(spells) do
+			local rec = ResolveRecipeId(id, prof)
 			if v == true then
 				st.spells[id] = true
-			elseif v == false and st.spells[id] == true then
+				if rec then MarkRecipeLearned(st, rec) end
+			elseif v == false then
 				-- the open window says this recipe is not learned: drop the stale true
-				st.spells[id] = nil
+				if st.spells[id] == true then st.spells[id] = nil end
+				if rec then
+					-- remember the explicit "not learned" so name/product matching cannot override it
+					if rec.spell then st.learnedSpells[rec.spell] = false end
+					if rec.id then st.learnedRecipes[rec.id] = false end
+				end
 			end
 		end
 	end
@@ -665,6 +676,78 @@ function NS.GetPlayerProfessions()
 	return set
 end
 
+-- v1.0.5: recipe ids and crafting spell ids share one number space (e.g. recipe 11480 = Arcanite Rod,
+-- spell 11480 = Transmute: Mithril to Truesilver). Resolve an id seen in a profession window / learned
+-- list to the recipe it belongs to, preferring a recipe of the profession being scanned.
+local idIndex, idIndexFor
+local function IdIndex()
+	local list = RecipeList()
+	if idIndex and idIndexFor == list then return idIndex end
+	local idx = { spell = {}, recipe = {} }
+	for _, rec in ipairs(list or {}) do
+		local prof = (rec.prof and rec.prof ~= "") and rec.prof or "Other"
+		if rec.spell and rec.spell > 0 then
+			idx.spell[rec.spell] = idx.spell[rec.spell] or {}
+			table.insert(idx.spell[rec.spell], rec)
+		end
+		if rec.id and rec.id > 0 then
+			idx.recipe[rec.id] = idx.recipe[rec.id] or {}
+			table.insert(idx.recipe[rec.id], rec)
+		end
+		rec._prof = prof
+	end
+	idIndex, idIndexFor = idx, list
+	return idx
+end
+
+-- Returns recipe, kind ("spell" or "recipe") or nil.
+ResolveRecipeId = function(id, prof)
+	if not id then return nil end
+	local idx = IdIndex()
+	local cs, cr = idx.spell[id], idx.recipe[id]
+	if prof then
+		if cs then for _, rec in ipairs(cs) do if rec._prof == prof then return rec, "spell" end end end
+		if cr then for _, rec in ipairs(cr) do if rec._prof == prof then return rec, "recipe" end end end
+		if cs or cr then return nil end
+	end
+	if cs and not cr then return cs[1], "spell" end
+	if cr and not cs then return cr[1], "recipe" end
+	if cs and cr then return nil end -- ambiguous without a profession
+	return nil
+end
+
+-- Record a learned recipe under both of its ids (spell + recipe) so lookups are exact.
+MarkRecipeLearned = function(st, rec)
+	local changed = false
+	if rec.spell and rec.spell > 0 and st.learnedSpells[rec.spell] ~= true then st.learnedSpells[rec.spell] = true; changed = true end
+	if rec.id and st.learnedRecipes[rec.id] ~= true then st.learnedRecipes[rec.id] = true; changed = true end
+	return changed
+end
+
+-- v1.0.5: legacy st.spells mixes spell ids (CraftProfit learned list, spellbook) and window ids.
+-- Classify each legacy entry with the recipe data: a spell id marks that recipe; a window id is
+-- resolved with the professions that were scanned. Ambiguous ids are left to name/product matching.
+MigrateKnownIds = function(st)
+	if st.idsVer == 105 or not RecipeList() then return end
+	local idx = IdIndex()
+	for id, v in pairs(st.spells) do
+		if v == true then
+			local cs, cr = idx.spell[id], idx.recipe[id]
+			if cs then
+				for _, rec in ipairs(cs) do MarkRecipeLearned(st, rec) end
+			elseif cr then
+				local hit = false
+				for _, rec in ipairs(cr) do
+					if st.scannedProfs[rec._prof] then MarkRecipeLearned(st, rec); hit = true end
+				end
+				if not hit and #cr == 1 then MarkRecipeLearned(st, cr[1]) end
+			end
+		end
+	end
+	st.idsVer = 105
+end
+
+
 function NS.ScanKnownSpells()
 	local list = RecipeList()
 	if not list then return false end
@@ -682,6 +765,19 @@ function NS.ScanKnownSpells()
 		-- v1.0.4: only record positives; never write false and never mark a profession scanned here
 		if rec.id and st.spells[rec.id] ~= true and SpellKnownTrue(rec.id) then
 			st.spells[rec.id] = true
+			changed = true
+		end
+		if rec.spell and st.spells[rec.spell] ~= true and SpellKnownTrue(rec.spell) then
+			st.spells[rec.spell] = true
+			changed = true
+		end
+		if rec.spell and st.learnedSpells[rec.spell] ~= true and SpellKnownTrue(rec.spell) then
+			MarkRecipeLearned(st, rec)
+			changed = true
+		end
+		-- a recipe id that is not some other recipe's spell id identifies this recipe
+		if rec.id and st.learnedRecipes[rec.id] ~= true and not IdIndex().spell[rec.id] and SpellKnownTrue(rec.id) then
+			MarkRecipeLearned(st, rec)
 			changed = true
 		end
 	end
@@ -735,15 +831,14 @@ function NS.ScanTradeSkillUI()
 		prof = NormalizeProfName(nm)
 		if prof then break end
 	end
-	local bySpell = {}
-	for _, rec in ipairs(RecipeList() or {}) do bySpell[rec.id] = (rec.prof and rec.prof ~= "") and rec.prof or "Other" end
 	local ids_, names, spells = {}, {}, {}
 	local found = 0
 	local profVotes = {}
 	for _, id in ipairs(ids) do
 		local ok2, info = pcall(T.GetRecipeInfo, id)
 		if ok2 and type(info) == "table" then
-			if bySpell[id] then profVotes[bySpell[id]] = (profVotes[bySpell[id]] or 0) + 1 end
+			local vrec = ResolveRecipeId(id, nil)
+			if vrec then profVotes[vrec._prof] = (profVotes[vrec._prof] or 0) + 1 end
 			-- CraftProfit treats a truthy info.learned as learned
 			if info.learned then
 				found = found + 1
@@ -900,11 +995,21 @@ function NS.ScanCraftProfitLearned()
 	if not st then return false end
 	local changed = false
 	local bySpell = {}
-	for _, rec in ipairs(RecipeList() or {}) do if rec.id then bySpell[rec.id] = rec end end
+	for _, rec in ipairs(RecipeList() or {}) do
+		if rec.id then bySpell[rec.id] = rec end
+	end
+	-- v1.0.5: CraftProfit stores the crafting spell id, which differs from the recipe id for every recipe.
+	local byCast = {}
+	for _, rec in ipairs(RecipeList() or {}) do
+		if rec.spell then byCast[rec.spell] = rec end
+	end
 	for id in pairs(learned) do
-		local rec = bySpell[id]
+		-- CraftProfit stores crafting spell ids; only fall back to a recipe id when no spell has this id
+		local rec = byCast[id]
+		if not rec and not IdIndex().spell[id] then rec = bySpell[id] end
 		if rec then
-			if st.spells[id] ~= true then st.spells[id] = true; changed = true end
+			if MarkRecipeLearned(st, rec) then changed = true end
+			if rec.spell and st.spells[rec.spell] ~= true then st.spells[rec.spell] = true; changed = true end
 			local prof = (rec.prof and rec.prof ~= "") and rec.prof or "Other"
 			local e = st.profs[prof]
 			if type(e) ~= "table" then e = { ids = {}, names = {} }; st.profs[prof] = e end
@@ -929,6 +1034,23 @@ function NS.ScanAllKnown()
 	local d = NS.ScanCrafts()
 	local e = NS.ScanCraftProfitLearned()
 	return (a or b or c or d or e) and true or false
+end
+
+local prodCount, prodCountFor
+local function ProductUnique(prof, prod)
+	local list = RecipeList()
+	if not list then return true end
+	if prodCountFor ~= list then
+		prodCount = {}
+		for _, rec in ipairs(list) do
+			if rec.prod and rec.prod > 0 then
+				local k = ((rec.prof and rec.prof ~= "") and rec.prof or "Other") .. ":" .. rec.prod
+				prodCount[k] = (prodCount[k] or 0) + 1
+			end
+		end
+		prodCountFor = list
+	end
+	return (prodCount[prof .. ":" .. prod] or 0) <= 1
 end
 
 local function ProfEntry(prof)
@@ -973,12 +1095,16 @@ function NS.IsCraftKnown(row)
 	if not row then return nil end
 	local prof = (row.prof and row.prof ~= "") and row.prof or "Other"
 	local st = KnownStore(false)
-	if st and row.recipeId and st.spells[row.recipeId] == true then return true end
+	if st and row.spell and st.learnedSpells[row.spell] == true then return true end
+	if st and row.recipeId and st.learnedRecipes[row.recipeId] == true then return true end
+	if st and ((row.spell and st.learnedSpells[row.spell] == false) or (row.recipeId and st.learnedRecipes[row.recipeId] == false)) then
+		return false
+	end
 	local e = ProfEntry(prof)
 	if e then
 		local ids, names = e.ids or {}, e.names or {}
-		if row.id and ids[row.id] then return true end
-		if row.recipeId and ids[row.recipeId] then return true end
+		-- product item ids only identify a recipe when no other recipe of this profession makes the same item
+		if row.id and ids[row.id] and ProductUnique(prof, row.id) then return true end
 		if row.name and names[row.name:lower()] then return true end
 		if row.prodName and names[row.prodName:lower()] then return true end
 		if row.name and names["~" .. (NormName(row.name) or "")] then return true end

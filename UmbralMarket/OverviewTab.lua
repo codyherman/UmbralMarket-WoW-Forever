@@ -802,7 +802,17 @@ function OV:EnsureRowPool(count)
 		self.rows[i] = row
 	end
 	-- newly created rows need the current column order / visibility / widths
-	if #self.rows > before and self.colLayout then self:LayoutColumns() end
+	if #self.rows > before and self.colLayout then
+		if self.colDrag then
+			-- v1.0.5: growing the row pool mid column-drag keeps the drag (and the lifted column) alive
+			local prev = self.colDragInternal
+			self.colDragInternal = true
+			self:LayoutColumns()
+			self.colDragInternal = prev
+		else
+			self:LayoutColumns()
+		end
+	end
 end
 
 function OV:ApplyRowBg(row, idx)
@@ -942,6 +952,8 @@ function OV:LayoutColumns()
 		if widths.week then row.weekBadge:SetWidth(max(62, min(86, widths.week - 10))) end
 	end
 	if self.dragKey then self:UpdateDropLine() end
+	-- v1.0.5: while a column is lifted, any relayout (drop, new rows) must not put its header / cells back
+	if self.colDrag and self.LiftDraggedColumn then self:LiftDraggedColumn() end
 end
 
 -- Called after any column order/visibility change: relayout + refresh menu state.
@@ -1110,6 +1122,146 @@ function OV:ColumnPress(hb, button)
 	EnsureDriver(self):Show()
 end
 
+-- ---------------------------------------------------------------------------
+-- v1.0.5: the dragged column is lifted as a whole. Its original header, divider grip and row cells
+-- leave the old slot completely; the row cells ride along under the floating header (same x) and are
+-- drawn above the neighbouring columns on an opaque lifted strip. Only the gold drop slot marks the
+-- gap. The real header/cells are shown again only when the float has settled (finish) or on cancel.
+-- ---------------------------------------------------------------------------
+local LIFT_LEVEL_BUMP = 20
+
+-- Frame levels are snapshotted for the whole subtree BEFORE anything is raised, because WoW shifts a
+-- frame's children by the same amount when its own level changes. Raising is then absolute
+-- (snapshot + bump) and restoring is absolute (snapshot), so it is correct either way.
+local function SnapshotTree(f, depth)
+	if not f or depth > 6 then return end
+	if f.umLiftBaseLevel == nil then
+		f.umLiftBaseLevel = (f.GetFrameLevel and f:GetFrameLevel()) or base or 1
+	end
+	if f.GetChildren then
+		local kids = { f:GetChildren() }
+		for i = 1, #kids do SnapshotTree(kids[i], depth + 1) end
+	end
+end
+
+local function ApplyTree(f, bump, depth)
+	if not f or depth > 6 then return end
+	if f.umLiftBaseLevel ~= nil and f.SetFrameLevel then
+		f:SetFrameLevel(bump and (f.umLiftBaseLevel + bump) or f.umLiftBaseLevel)
+	end
+	if f.GetChildren then
+		local kids = { f:GetChildren() }
+		for i = 1, #kids do ApplyTree(kids[i], bump, depth + 1) end
+	end
+end
+
+local function RaiseTree(f, bump)
+	if not f then return end
+	SnapshotTree(f, 0)
+	ApplyTree(f, bump, 0)
+end
+
+local function RestoreTree(f)
+	if not f or f.umLiftBaseLevel == nil then return end
+	ApplyTree(f, nil, 0)
+	local function clear(g, depth)
+		if not g or depth > 6 then return end
+		g.umLiftBaseLevel = nil
+		if g.GetChildren then
+			local kids = { g:GetChildren() }
+			for i = 1, #kids do clear(kids[i], depth + 1) end
+		end
+	end
+	clear(f, 0)
+end
+
+-- Opaque strip + thin gold side edges on a lifted cell so it reads as part of one lifted column
+-- while it passes over its neighbours.
+local function EnsureLiftSkin(cell)
+	if cell.umLiftFill then return end
+	local fill = cell:CreateTexture(nil, "BACKGROUND")
+	fill:SetAllPoints(cell)
+	fill:SetColorTexture(0.105, 0.082, 0.058, 1)
+	cell.umLiftFill = fill
+	local l = cell:CreateTexture(nil, "BORDER")
+	l:SetWidth(1)
+	l:SetPoint("TOPLEFT", cell, "TOPLEFT", 0, 0)
+	l:SetPoint("BOTTOMLEFT", cell, "BOTTOMLEFT", 0, 0)
+	l:SetColorTexture(C.gold[1], C.gold[2], C.gold[3], 0.55)
+	cell.umLiftEdgeL = l
+	local r = cell:CreateTexture(nil, "BORDER")
+	r:SetWidth(1)
+	r:SetPoint("TOPRIGHT", cell, "TOPRIGHT", 0, 0)
+	r:SetPoint("BOTTOMRIGHT", cell, "BOTTOMRIGHT", 0, 0)
+	r:SetColorTexture(C.gold[1], C.gold[2], C.gold[3], 0.55)
+	cell.umLiftEdgeR = r
+end
+
+local function SetLiftSkin(cell, on)
+	if on then EnsureLiftSkin(cell) end
+	if cell.umLiftFill then cell.umLiftFill:SetShown(on) end
+	if cell.umLiftEdgeL then cell.umLiftEdgeL:SetShown(on) end
+	if cell.umLiftEdgeR then cell.umLiftEdgeR:SetShown(on) end
+end
+
+-- Widgets inside a cell that are frames (their own level): listed explicitly so they are raised even
+-- where GetChildren is unavailable.
+local function LiftWidgets(row, key)
+	local t = {}
+	local function add(w) if type(w) == "table" and w.SetFrameLevel then t[#t + 1] = w end end
+	if key == "item" then add(row.star); add(row.icon)
+	elseif key == "week" then add(row.weekBadge)
+	elseif key == "spark" then add(row.spark)
+	elseif key == "gpd" then add(row.gpdBar)
+	elseif key == "stock" then add(row.stockBar) end
+	return t
+end
+
+-- Hides the dragged column in its old slot and places its row cells at the floating header's x.
+function OV:LiftDraggedColumn()
+	local D = self.colDrag
+	if not D or not D.key then return end
+	local key = D.key
+	local x = D.floatX or D.origX or 0
+	local hb = D.hb or self:HeaderFor(key)
+	if hb then hb:SetAlpha(0) end -- original header gone (not a ghost)
+	local grip = self:HandleFor(key)
+	if grip then grip:Hide() end -- its divider / resize grip goes with it
+	D.liftedCells = D.liftedCells or {}
+	for _, row in ipairs(self.rows) do
+		local cell = row.cells and row.cells[key]
+		if cell then
+			cell:ClearAllPoints()
+			cell:SetPoint("TOPLEFT", x, 0)
+			RaiseTree(cell, LIFT_LEVEL_BUMP)
+			for _, w in ipairs(LiftWidgets(row, key)) do if w.umLiftBaseLevel == nil then RaiseTree(w, LIFT_LEVEL_BUMP) end end
+			SetLiftSkin(cell, true)
+			D.liftedCells[cell] = true
+		end
+	end
+end
+
+-- Puts every lifted cell back to its normal level and removes the lifted strip.
+local function ReleaseLiftedColumn(self, D)
+	if not D then return end
+	local key = D.key
+	for _, row in ipairs(self.rows or {}) do
+		local cell = row.cells and key and row.cells[key]
+		if cell then
+			RestoreTree(cell)
+			SetLiftSkin(cell, false)
+		end
+		if key then for _, w in ipairs(LiftWidgets(row, key)) do RestoreTree(w) end end
+	end
+	if D.liftedCells then
+		for cell in pairs(D.liftedCells) do
+			RestoreTree(cell)
+			SetLiftSkin(cell, false)
+		end
+		D.liftedCells = nil
+	end
+end
+
 function OV:BeginColumnDrag(hb)
 	local L = self.colLayout
 	if not L or not hb then return end
@@ -1158,7 +1310,7 @@ function OV:BeginColumnDrag(hb)
 	self.colPress = nil
 
 	if GameTooltip then GameTooltip:Hide() end
-	hb:SetAlpha(0.22) -- ghost of the original slot
+	hb:SetAlpha(0) -- v1.0.5: the original header leaves its slot (the floating header is the column)
 
 	local fl = EnsureFloat(self)
 	fl:SetWidth(D.dragW)
@@ -1173,6 +1325,7 @@ function OV:BeginColumnDrag(hb)
 	self:UpdateDropSlot()
 	slot:Show()
 	ComputeTargets(D)
+	self:LiftDraggedColumn()
 	EnsureDriver(self):Show()
 end
 
@@ -1264,6 +1417,7 @@ function OV:ColumnDragUpdate(elapsed)
 			self:UpdateDropSlot()
 		end
 		EaseColumns(self, D, a)
+		self:LiftDraggedColumn() -- cells ride with the floating header; recycled rows stay lifted
 		return
 	end
 
@@ -1277,6 +1431,7 @@ function OV:ColumnDragUpdate(elapsed)
 		fl:SetPoint("TOPLEFT", self.hdr, "TOPLEFT", D.floatX, D.lift)
 	end
 	local settled = EaseColumns(self, D, a)
+	self:LiftDraggedColumn() -- the lifted column glides into the gap together with the float
 	if (D.settleT >= SETTLE_TIME and settled and abs(gx - D.floatX) < 0.6) or D.settleT >= SETTLE_MAX then
 		self:FinishColumnDrag()
 	end
@@ -1334,7 +1489,8 @@ function OV:DropColumnDrag()
 			D.slot = s
 		end
 	end
-	if D.hb then D.hb:SetAlpha(0.22) end
+	-- v1.0.5: the real column stays hidden until the float settles into the gap (FinishColumnDrag)
+	self:LiftDraggedColumn()
 	self:UpdateDropSlot()
 end
 
@@ -1343,6 +1499,7 @@ function OV:FinishColumnDrag()
 	self.colDrag = nil
 	self.dragKey = nil
 	self.dragHeader = nil
+	ReleaseLiftedColumn(self, D)
 	if self.dragFloat then self.dragFloat:Hide() end
 	if self.dropSlot then self.dropSlot:Hide() end
 	if self.dropLine then self.dropLine:Hide() end
@@ -1364,12 +1521,13 @@ function OV:CancelColumnDrag()
 	self.colDrag = nil
 	self.dragKey = nil
 	self.dragHeader = nil
+	ReleaseLiftedColumn(self, D)
 	if self.dragFloat then self.dragFloat:Hide() end
 	if self.dropSlot then self.dropSlot:Hide() end
 	if self.dropLine then self.dropLine:Hide() end
 	if self.colDragDriver then self.colDragDriver:Hide() end
 	for _, h in ipairs(self.colHeaders or {}) do h:SetAlpha(1) end
-	self:LayoutColumns()
+	self:LayoutColumns() -- restores the column (header, grip, cells) in its original slot
 end
 
 -- True (once) if the click that just happened ended a drag, so it must not sort.

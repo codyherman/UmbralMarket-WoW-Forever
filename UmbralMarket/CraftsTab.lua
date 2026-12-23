@@ -148,7 +148,7 @@ function CT:GetAllRows()
 		for i = 1, #(list or {}) do
 			local r = list[i]
 			if r.margin == nil then
-				r.margin = (r.matsCost and r.matsCost > 0) and (r.profit / r.matsCost) or nil
+				r.margin = (r.profit and r.matsCost and r.matsCost > 0) and (r.profit / r.matsCost) or nil
 			end
 			if r.craftQty == nil then
 				local rec = rawById[r.recipeId]

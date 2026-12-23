@@ -243,12 +243,17 @@ function E:Build()
 				total = rp * rg[2],
 			}
 		end
-		if sellTotal > 0 and matsOk then
-			local profit = floor(sellTotal * 0.95 - matsCost + 0.5)
+		-- v1.0.5: never hide a recipe because a price is missing; unknown values stay nil (shown as "-").
+		do
+			local sellKnown = sellTotal > 0
+			local profit, profitPerDay = nil, nil
+			if sellKnown and matsOk then
+				profit = floor(sellTotal * 0.95 - matsCost + 0.5)
+			end
 			local cdDays = rec.cd or 0
-			local profitPerDay = cdDays > 0 and floor(profit / cdDays + 0.5) or profit
+			if profit then profitPerDay = cdDays > 0 and floor(profit / cdDays + 0.5) or profit end
 			local row = {
-				id = rec.prod,
+				id = (rec.prod and rec.prod > 0) and rec.prod or nil,
 				recipeId = rec.id,
 				name = rec.name,
 				prodName = prodItem and prodItem.name or rec.name,
@@ -258,10 +263,12 @@ function E:Build()
 				catId = prodItem and prodItem.catId or "other",
 				catLabel = rec.prof or "Craft",
 				cdDays = cdDays,
-				matsCost = matsCost,
-				sellTotal = sellTotal,
+				matsCost = matsOk and matsCost or nil,
+				sellTotal = sellKnown and sellTotal or nil,
 				mkt = sellUnit,
 				profit = profit,
+				priceMissing = not (sellKnown and matsOk) or nil,
+				spell = rec.spell,
 				profitPerDay = profitPerDay,
 				matsDetail = matsDetail,
 				weekMed = prodItem and prodItem.weekMed or sellUnit,
@@ -287,8 +294,16 @@ function E:Build()
 			end
 		end
 	end
-	table.sort(self.cooldowns, function(a, b) return a.profit > b.profit end)
-	table.sort(self.crafts, function(a, b) return a.profit > b.profit end)
+	local function ByProfitDesc(a, b)
+		local pa, pb = a.profit, b.profit
+		if pa == nil and pb == nil then return (a.recipeId or 0) < (b.recipeId or 0) end
+		if pa == nil then return false end
+		if pb == nil then return true end
+		if pa ~= pb then return pa > pb end
+		return (a.recipeId or 0) < (b.recipeId or 0)
+	end
+	table.sort(self.cooldowns, ByProfitDesc)
+	table.sort(self.crafts, ByProfitDesc)
 
 	self.tiles = {
 		biggest = self.biggest[1],
