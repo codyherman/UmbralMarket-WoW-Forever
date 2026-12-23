@@ -282,80 +282,54 @@ $cooldownDays = @{
     'transmute: water to undeath' = 1
 }
 
+# Keep EVERY craftable recipe from the API (cooldowns + all crafts), including recipes whose
+# product or reagents have no Auction House price right now (the addon shows a dash for unknown
+# profit instead of hiding the recipe). Recipes with no product item (enchants applied to gear,
+# campfire) have no AH sell price, so they are listed with a dash as well.
 $recList = if ($recipesRaw -is [System.Collections.IDictionary] -and $recipesRaw.ContainsKey('recipes')) { $recipesRaw['recipes'] } else { $recipesRaw }
+$profNames = if ($recipesRaw -is [System.Collections.IDictionary] -and $recipesRaw.ContainsKey('professions')) { $recipesRaw['professions'] } else { $null }
 $selectedRecipes = New-Object System.Collections.ArrayList
-$craftCandidates = New-Object System.Collections.ArrayList
 $neededIds = @{}
-$seenProds = @{}
+$seenRec = @{}
 
 foreach ($rec in $recList) {
     $name = ([string]$rec['name']).Trim()
     $lname = $name.ToLowerInvariant()
-    $prodObj = $rec['product']
-    if ($null -eq $prodObj) { continue }
-    $prod = [int]$prodObj
-    $qty = if ($null -ne $rec['qty'] -and [int]$rec['qty'] -gt 0) { [int]$rec['qty'] } else { 1 }
     $reagents = $rec['reagents']
-    if ($null -eq $reagents -or $reagents.Count -eq 0) { continue }
+    if ($name -eq '' -or $null -eq $reagents -or $reagents.Count -eq 0) { continue }
+    $prod = if ($null -ne $rec['product']) { [int]$rec['product'] } else { 0 }
+    $qty = if ($null -ne $rec['qty'] -and [int]$rec['qty'] -gt 0) { [int]$rec['qty'] } else { 1 }
+    $recId = if ($null -ne $rec['recipe']) { [int]$rec['recipe'] } elseif ($null -ne $rec['spell']) { [int]$rec['spell'] } else { 0 }
+    if ($seenRec.ContainsKey($recId)) { continue }
+    $seenRec[$recId] = $true
 
     $cdDays = 0
     if ($cooldownDays.ContainsKey($lname)) {
         $cdDays = $cooldownDays[$lname]
     }
 
-    $prodItem = $plainItems[$prod]
-    $prodPrice = if ($null -ne $prodItem -and $null -ne $prodItem.mkt) { [double]$prodItem.mkt } else { 0.0 }
-    $prodSpd   = if ($null -ne $prodItem -and $null -ne $prodItem.spd) { [double]$prodItem.spd } else { 0.0 }
-
-    $matsCost = 0.0
-    $matsOk = $true
     $rgArr = @()
     foreach ($rg in $reagents) {
-        $rid = [int]$rg[0]
-        $rqty = [int]$rg[1]
-        $rgArr += ,@($rid, $rqty)
-        $ri = $plainItems[$rid]
-        if ($null -eq $ri -or $null -eq $ri.mkt -or [double]$ri.mkt -le 0) {
-            $matsOk = $false
-        } else {
-            $matsCost += ([double]$ri.mkt * $rqty)
-        }
+        $rgArr += ,@([int]$rg[0], [int]$rg[1])
     }
 
-    $profStr = [string]$rec['profession']
-    if ($profStr.Length -gt 0) {
+    $profKey = [string]$rec['profession']
+    $profStr = $profKey
+    if ($null -ne $profNames -and $profNames -is [System.Collections.IDictionary] -and $profNames.ContainsKey($profKey)) {
+        $profStr = [string]$profNames[$profKey]
+    } elseif ($profStr.Length -gt 0) {
         $profStr = $profStr.Substring(0,1).ToUpperInvariant() + $profStr.Substring(1)
     }
-    $recId = if ($null -ne $rec['recipe']) { [int]$rec['recipe'] } elseif ($null -ne $rec['spell']) { [int]$rec['spell'] } else { 0 }
+    $spellId = if ($null -ne $rec['spell']) { [int]$rec['spell'] } else { 0 }
     $recObj = @{
-        id = $recId; name = $name; prof = $profStr; prod = $prod; qty = $qty; cd = $cdDays; reagents = $rgArr
+        id = $recId; spell = $spellId; name = $name; prof = $profStr; prod = $prod; qty = $qty; cd = $cdDays; reagents = $rgArr
     }
-
-    if ($cdDays -gt 0) {
-        [void]$selectedRecipes.Add($recObj)
-        $seenProds[$prod] = $true
-        $neededIds[$prod] = $true
-        foreach ($rg in $rgArr) { $neededIds[$rg[0]] = $true }
-    } elseif ($prodPrice -gt 0 -and $matsOk -and $prodSpd -ge 3.0) {
-        $profit = [Math]::Round($prodPrice * $qty * 0.95 - $matsCost)
-        if ($profit -ge 10000) {
-            [void]$craftCandidates.Add(@{ profit = $profit; spd = $prodSpd; rec = $recObj })
-        }
-    }
+    [void]$selectedRecipes.Add($recObj)
+    if ($prod -gt 0) { $neededIds[$prod] = $true }
+    foreach ($rg in $rgArr) { $neededIds[$rg[0]] = $true }
 }
 
-$sortedCrafts = $craftCandidates | Sort-Object -Property @{Expression={ $_.profit }; Descending=$true}, @{Expression={ $_.spd }; Descending=$true}
-$keptCrafts = 0
-foreach ($c in $sortedCrafts) {
-    $r = $c.rec
-    if ($seenProds.ContainsKey($r.prod)) { continue }
-    $seenProds[$r.prod] = $true
-    [void]$selectedRecipes.Add($r)
-    $neededIds[$r.prod] = $true
-    foreach ($rg in $r.reagents) { $neededIds[$rg[0]] = $true }
-    $keptCrafts++
-    if ($keptCrafts -ge 45) { break }
-}
+$selectedRecipes = @($selectedRecipes | Sort-Object -Property @{Expression={ [string]$_.prof }}, @{Expression={ [string]$_.name }}, @{Expression={ [int]$_.id }})
 
 if ($null -ne $raidRaw['items']) {
     foreach ($k in $raidRaw['items'].Keys) {
@@ -454,7 +428,7 @@ foreach ($rec in $selectedRecipes) {
     foreach ($rg in $rec.reagents) {
         $rgParts += ('{' + $rg[0] + ',' + $rg[1] + '}')
     }
-    [void]$sb.AppendLine('    {id=' + $rec.id + ',name=' + (Format-LuaStr $rec.name) + ',prof=' + (Format-LuaStr $rec.prof) + ',prod=' + $rec.prod + ',qty=' + $rec.qty + ',cd=' + $rec.cd + ',reagents={' + ($rgParts -join ',') + '}},')
+    [void]$sb.AppendLine('    {id=' + $rec.id + ',spell=' + $rec.spell + ',name=' + (Format-LuaStr $rec.name) + ',prof=' + (Format-LuaStr $rec.prof) + ',prod=' + $rec.prod + ',qty=' + $rec.qty + ',cd=' + $rec.cd + ',reagents={' + ($rgParts -join ',') + '}},')
 }
 [void]$sb.AppendLine('  },')
 
