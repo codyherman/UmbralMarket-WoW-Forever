@@ -1,7 +1,7 @@
 -- Core namespace, Umbral Market bronze-and-gold palette, formatters, SavedVariables, and slash commands.
 local ADDON_NAME, NS = ...
 NS.name = ADDON_NAME
-NS.version = "1.0.1"
+NS.version = "1.0.6"
 
 local floor, abs, max, min = math.floor, math.abs, math.max, math.min
 
@@ -554,7 +554,8 @@ local function HealKnownStore(st)
 	st.healVer = KNOWN_HEAL_VER
 end
 
-local MigrateKnownIds, MarkRecipeLearned, ResolveRecipeId
+local MigrateKnownIds, MarkRecipeLearned, ResolveRecipeId, PurgeUnownedKnown, OwnedProfessions
+local purging = false
 local function KnownStore(create)
 	local db = NS.db
 	if type(db) ~= "table" then return nil end
@@ -577,6 +578,11 @@ local function KnownStore(create)
 	if type(st.learnedRecipes) ~= "table" then st.learnedRecipes = {} end
 	HealKnownStore(st)
 	MigrateKnownIds(st)
+	if not purging and PurgeUnownedKnown then
+		purging = true
+		PurgeUnownedKnown(st)
+		purging = false
+	end
 	return st
 end
 NS.GetKnownStore = KnownStore
@@ -618,6 +624,9 @@ local function StoreProf(prof, ids, names, spells, found)
 	if not st or not prof or prof == "" then return false end
 	prof = NormalizeProfName(prof) or prof
 	if not found or found <= 0 then return false end
+	-- v1.0.6: never record a window scan under a profession this character does not have
+	local owned = OwnedProfessions and OwnedProfessions(st)
+	if owned and not owned[prof] then return false end
 	st.profs[prof] = { ids = ids, names = names }
 	st.scannedProfs[prof] = true
 	st.noProf[prof] = nil
@@ -659,16 +668,48 @@ end
 
 -- Professions the character has, from GetProfessions / GetProfessionInfo (canonical names). nil if unknown.
 function NS.GetPlayerProfessions()
-	if type(GetProfessions) ~= "function" or type(GetProfessionInfo) ~= "function" then return nil end
-	local ok, a, b, c, d, e, f = pcall(GetProfessions)
-	if not ok then return nil end
 	local set, any = {}, false
-	for _, idx in ipairs({ a or false, b or false, c or false, d or false, e or false, f or false }) do
-		if idx then
-			local ok2, name = pcall(GetProfessionInfo, idx)
-			if ok2 and type(name) == "string" and name ~= "" then
-				set[NormalizeProfName(name) or name] = true
-				any = true
+	local function Add(name)
+		if type(name) ~= "string" or name == "" then return end
+		local canon = NormalizeProfName(name)
+		if canon then set[canon] = true; any = true end
+	end
+	if type(GetProfessions) == "function" and type(GetProfessionInfo) == "function" then
+		local ok, a, b, c, d, e, f = pcall(GetProfessions)
+		if ok then
+			for _, idx in ipairs({ a or false, b or false, c or false, d or false, e or false, f or false }) do
+				if idx then
+					local ok2, name = pcall(GetProfessionInfo, idx)
+					if ok2 and type(name) == "string" and name ~= "" then
+						set[NormalizeProfName(name) or name] = true
+						any = true
+					end
+				end
+			end
+		end
+	end
+	-- v1.0.6: some clients leave secondary professions (Cooking, First Aid, Fishing) out of GetProfessions.
+	-- Add any profession the skill list says this character has. Only adds; never removes.
+	if type(GetNumSkillLines) == "function" and type(GetSkillLineInfo) == "function" then
+		local okN, n = pcall(GetNumSkillLines)
+		if okN and type(n) == "number" then
+			for i = 1, n do
+				local ok, name, isHeader, _, rank, _, _, maxRank = pcall(GetSkillLineInfo, i)
+				if ok and not isHeader and ((tonumber(rank) or 0) > 0 or (tonumber(maxRank) or 0) > 0) then Add(name) end
+			end
+		end
+	end
+	local SI = C_SkillInfo
+	if type(SI) == "table" and type(SI.GetNumSkillLines) == "function" and type(SI.GetSkillLineInfo) == "function" then
+		local okN, n = pcall(SI.GetNumSkillLines)
+		if okN and type(n) == "number" then
+			for i = 1, n do
+				local ok, info = pcall(SI.GetSkillLineInfo, i)
+				if ok and type(info) == "table" and not info.isHeader then
+					local rank = tonumber(info.rank) or tonumber(info.skillRank) or 0
+					local maxRank = tonumber(info.maxRank) or 0
+					if rank > 0 or maxRank > 0 then Add(info.name) end
+				end
 			end
 		end
 	end
@@ -748,6 +789,93 @@ MigrateKnownIds = function(st)
 end
 
 
+-- v1.0.6: professions this character actually has.
+-- GetProfessions() is authoritative when it answers. When it does not (nil), fall back to the saved
+-- noProf flags from the last successful check. Returns a set, or nil when ownership is unknown.
+local function OwnedProfessions(st)
+	local profs = NS.GetPlayerProfessions()
+	if profs then return profs, true end
+	if st and type(st.noProf) == "table" then
+		local any = false
+		for _, v in pairs(st.noProf) do if v then any = true; break end end
+		if any then
+			local set = {}
+			for _, p in ipairs(CANON_PROFS) do if not st.noProf[p] then set[p] = true end end
+			return set, false
+		end
+	end
+	return nil, false
+end
+
+-- v1.0.6: a profession the character does not have can never have Known recipes. Removes every saved
+-- Known record that belongs only to such professions (saved window scans, spellbook hits, CraftProfit
+-- learned list, migrated v1.0.3/v1.0.4 data). Ids shared with a recipe of an owned profession stay.
+local function PurgeUnownedKnown(st)
+	local list = RecipeList()
+	if not st or not list then return false end
+	local owned = OwnedProfessions(st)
+	if not owned then return false end
+	local changed = false
+	local ownedIds, foreignIds = {}, {}
+	for _, rec in ipairs(list) do
+		local prof = (rec.prof and rec.prof ~= "") and rec.prof or "Other"
+		local dst = owned[prof] and ownedIds or foreignIds
+		if rec.spell and rec.spell > 0 then dst[rec.spell] = true end
+		if rec.id and rec.id > 0 then dst[rec.id] = true end
+	end
+	local function IsForeign(id) return id and foreignIds[id] and not ownedIds[id] end
+	for _, key in ipairs({ "learnedSpells", "learnedRecipes", "spells" }) do
+		local t = st[key]
+		if type(t) == "table" then
+			for id in pairs(t) do
+				if IsForeign(id) then t[id] = nil; changed = true end
+			end
+		end
+	end
+	-- products / names recorded under a profession the character does not have, or recorded under the
+	-- wrong profession (a scan saved under another profession's name)
+	local prodOwner, nameOwner = {}, {}
+	for _, rec in ipairs(list) do
+		local prof = (rec.prof and rec.prof ~= "") and rec.prof or "Other"
+		if rec.prod and rec.prod > 0 then
+			prodOwner[rec.prod] = prodOwner[rec.prod] or {}
+			prodOwner[rec.prod][prof] = true
+		end
+		if rec.name then
+			local low = rec.name:lower()
+			nameOwner[low] = nameOwner[low] or {}
+			nameOwner[low][prof] = true
+			local n = NormName(rec.name)
+			if n then nameOwner["~" .. n] = nameOwner["~" .. n] or {}; nameOwner["~" .. n][prof] = true end
+		end
+	end
+	for prof, e in pairs(st.profs) do
+		local canon = NormalizeProfName(prof) or prof
+		if not owned[canon] then
+			st.profs[prof] = nil; changed = true
+		elseif type(e) == "table" then
+			for id in pairs(type(e.ids) == "table" and e.ids or {}) do
+				local o = prodOwner[id]
+				if o and not o[canon] then e.ids[id] = nil; changed = true end
+			end
+			for nm in pairs(type(e.names) == "table" and e.names or {}) do
+				local o = nameOwner[nm]
+				if o and not o[canon] then e.names[nm] = nil; changed = true end
+			end
+		end
+	end
+	for prof in pairs(st.scannedProfs) do
+		local canon = NormalizeProfName(prof) or prof
+		if not owned[canon] then st.scannedProfs[prof] = nil; changed = true end
+	end
+	for _, p in ipairs(CANON_PROFS) do
+		if not owned[p] and not st.noProf[p] then st.noProf[p] = true; changed = true end
+		if owned[p] and st.noProf[p] then st.noProf[p] = nil; changed = true end
+	end
+	return changed
+end
+NS.PurgeUnownedKnown = function() local st = KnownStore(false); return st and PurgeUnownedKnown(st) or false end
+
 function NS.ScanKnownSpells()
 	local list = RecipeList()
 	if not list then return false end
@@ -762,21 +890,23 @@ function NS.ScanKnownSpells()
 		elseif profs and profs[prof] and st.noProf[prof] then
 			st.noProf[prof] = nil; changed = true
 		end
+		-- v1.0.6: a profession the character does not have never records Known recipes
+		local skip = profs and not profs[prof]
 		-- v1.0.4: only record positives; never write false and never mark a profession scanned here
-		if rec.id and st.spells[rec.id] ~= true and SpellKnownTrue(rec.id) then
+		if not skip and rec.id and st.spells[rec.id] ~= true and SpellKnownTrue(rec.id) then
 			st.spells[rec.id] = true
 			changed = true
 		end
-		if rec.spell and st.spells[rec.spell] ~= true and SpellKnownTrue(rec.spell) then
+		if not skip and rec.spell and st.spells[rec.spell] ~= true and SpellKnownTrue(rec.spell) then
 			st.spells[rec.spell] = true
 			changed = true
 		end
-		if rec.spell and st.learnedSpells[rec.spell] ~= true and SpellKnownTrue(rec.spell) then
+		if not skip and rec.spell and st.learnedSpells[rec.spell] ~= true and SpellKnownTrue(rec.spell) then
 			MarkRecipeLearned(st, rec)
 			changed = true
 		end
 		-- a recipe id that is not some other recipe's spell id identifies this recipe
-		if rec.id and st.learnedRecipes[rec.id] ~= true and not IdIndex().spell[rec.id] and SpellKnownTrue(rec.id) then
+		if not skip and rec.id and st.learnedRecipes[rec.id] ~= true and not IdIndex().spell[rec.id] and SpellKnownTrue(rec.id) then
 			MarkRecipeLearned(st, rec)
 			changed = true
 		end
@@ -1003,10 +1133,13 @@ function NS.ScanCraftProfitLearned()
 	for _, rec in ipairs(RecipeList() or {}) do
 		if rec.spell then byCast[rec.spell] = rec end
 	end
+	local owned = OwnedProfessions and OwnedProfessions(st)
 	for id in pairs(learned) do
 		-- CraftProfit stores crafting spell ids; only fall back to a recipe id when no spell has this id
 		local rec = byCast[id]
 		if not rec and not IdIndex().spell[id] then rec = bySpell[id] end
+		-- v1.0.6: ignore learned recipes of professions this character does not have
+		if rec and owned and not owned[(rec.prof and rec.prof ~= "") and rec.prof or "Other"] then rec = nil end
 		if rec then
 			if MarkRecipeLearned(st, rec) then changed = true end
 			if rec.spell and st.spells[rec.spell] ~= true then st.spells[rec.spell] = true; changed = true end
@@ -1033,7 +1166,9 @@ function NS.ScanAllKnown()
 	local c = NS.ScanTradeSkills()
 	local d = NS.ScanCrafts()
 	local e = NS.ScanCraftProfitLearned()
-	return (a or b or c or d or e) and true or false
+	local st = KnownStore(false)
+	local f = st and PurgeUnownedKnown and PurgeUnownedKnown(st)
+	return (a or b or c or d or e or f) and true or false
 end
 
 local prodCount, prodCountFor
@@ -1095,6 +1230,9 @@ function NS.IsCraftKnown(row)
 	if not row then return nil end
 	local prof = (row.prof and row.prof ~= "") and row.prof or "Other"
 	local st = KnownStore(false)
+	-- v1.0.6: a profession this character does not have is never Known, whatever any source recorded
+	local owned = OwnedProfessions and OwnedProfessions(st)
+	if owned and not owned[prof] then return false end
 	if st and row.spell and st.learnedSpells[row.spell] == true then return true end
 	if st and row.recipeId and st.learnedRecipes[row.recipeId] == true then return true end
 	if st and ((row.spell and st.learnedSpells[row.spell] == false) or (row.recipeId and st.learnedRecipes[row.recipeId] == false)) then

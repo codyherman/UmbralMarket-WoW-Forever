@@ -45,7 +45,7 @@ CT.ForwardWheel = ForwardWheel
 local COLS = {
 	{ key = "recipe", label = "Recipe",        align = "LEFT",   sort = "name" },
 	{ key = "prof",   label = "Profession",    align = "LEFT",   w = 104, sort = "prof" },
-	{ key = "cd",     label = "Cooldown",      align = "CENTER", w = 68,  sort = "cdDays" },
+	{ key = "cd",     label = "Cooldown",      align = "CENTER", w = 156, sort = "cdDays" },
 	{ key = "mats",   label = "Mats (AH)",     align = "RIGHT",  w = 90,  sort = "matsCost" },
 	{ key = "sell",   label = "Sell Price",    align = "RIGHT",  w = 90,  sort = "sellTotal" },
 	{ key = "profit", label = "Profit",        align = "RIGHT",  w = 92,  sort = "profit" },
@@ -55,7 +55,10 @@ local COLS = {
 }
 
 local PROF_ORDER = { "Alchemy", "Blacksmithing", "Cooking", "Enchanting", "Engineering", "First Aid",
-	"Leatherworking", "Tailoring", "Jewelcrafting", "Mining" }
+	"Leatherworking", "Tailoring", "Jewelcrafting", "Mining", "Fishing", "Herbalism", "Skinning" }
+-- v1.0.6: gathering professions are shown in their own group on a second row
+local GATHERING = { Mining = true, Fishing = true, Herbalism = true, Skinning = true }
+local GATHER_ORDER = { "Mining", "Fishing", "Herbalism", "Skinning" }
 
 local KIND_FILTERS = {
 	{ id = "all",       label = "All" },
@@ -69,6 +72,74 @@ local function CDLabel(days)
 	if days == 1 then return "|cfff3c95fDaily|r" end
 	if days == 2 then return "|cfff3c95f48h|r" end
 	return "|cfff3c95f" .. days .. "d|r"
+end
+
+-- v1.0.6: remaining cooldown time, only when the game reports it.
+-- Returns seconds remaining (0 = ready), or nil when unknown.
+local function CooldownRemaining(r)
+	local ids = { r.spell, r.recipeId }
+	local T = C_TradeSkillUI
+	if type(T) == "table" and type(T.GetRecipeCooldown) == "function" then
+		for _, id in ipairs(ids) do
+			if id and id > 0 then
+				local ok, cd = pcall(T.GetRecipeCooldown, id)
+				if ok and type(cd) == "number" then return max(0, cd) end
+			end
+		end
+	end
+	local function FromStart(start, duration)
+		if type(start) ~= "number" or type(duration) ~= "number" then return nil end
+		-- 0/0 from the spell APIs can also mean "unknown spell": treat it as unknown, never as Ready
+		if start <= 0 or duration <= 0 then return nil end
+		local now = (GetTime and GetTime()) or 0
+		-- the global cooldown (<= 1.5s) is not a recipe cooldown
+		if duration <= 1.5 then return nil end
+		return max(0, start + duration - now)
+	end
+	if C_Spell and type(C_Spell.GetSpellCooldown) == "function" then
+		for _, id in ipairs(ids) do
+			if id and id > 0 then
+				local ok, info = pcall(C_Spell.GetSpellCooldown, id)
+				if ok and type(info) == "table" then
+					local rem = FromStart(info.startTime, info.duration)
+					if rem then return rem end
+				end
+			end
+		end
+	end
+	if type(GetSpellCooldown) == "function" then
+		for _, id in ipairs(ids) do
+			if id and id > 0 then
+				local ok, start, duration = pcall(GetSpellCooldown, id)
+				if ok then
+					local rem = FromStart(start, duration)
+					if rem then return rem end
+				end
+			end
+		end
+	end
+	return nil
+end
+
+local function FormatLeft(sec)
+	sec = floor((sec or 0) + 0.5)
+	local d = floor(sec / 86400)
+	local h = floor((sec % 86400) / 3600)
+	local m = floor((sec % 3600) / 60)
+	if d > 0 then return d .. "d " .. h .. "h left" end
+	if h > 0 then return h .. "h " .. m .. "m left" end
+	if m > 0 then return m .. "m left" end
+	return "<1m left"
+end
+
+-- "Daily", "Daily  |cff..|r 6h 12m left", or "Daily  |cff..|r Ready". Crafts keep "Craft".
+local function CDCellText(r)
+	local base = CDLabel(r.cdDays)
+	if not (r.isCD and r.cdDays and r.cdDays > 0) then return base, nil end
+	local rem = CooldownRemaining(r)
+	if rem == nil then return base, nil end
+	if rem <= 0 then return base .. "   |cff8fd494Ready|r", 0 end
+	return base .. "   |cffcdbfa7" .. FormatLeft(rem) .. "|r", rem
 end
 
 local function CDLong(days)
@@ -216,15 +287,29 @@ function CT:Create(parent)
 		self.searchText = (txt or ""):lower()
 		self:Refresh()
 	end)
-	searchBox:SetPoint("RIGHT", 0, 0)
 	self.searchBox = searchBox
+
+	-- v1.0.6: gathering professions (Mining, Fishing, Herbalism, Skinning) get their own row under the
+	-- crafting professions, with the recipe search on the right, so no profession button overlaps.
+	local gatherBar = CreateFrame("Frame", nil, f)
+	gatherBar:SetPoint("TOPLEFT", bar1, "BOTTOMLEFT", 0, -4)
+	gatherBar:SetPoint("TOPRIGHT", bar1, "BOTTOMRIGHT", 0, -4)
+	gatherBar:SetHeight(24)
+	self.gatherBar = gatherBar
+	local gatherLbl = gatherBar:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+	gatherLbl:SetPoint("LEFT", 4, 0)
+	gatherLbl:SetText("|cffc9a36bGathering:|r")
+	self.gatherLbl = gatherLbl
+	searchBox:SetParent(gatherBar)
+	searchBox:ClearAllPoints()
+	searchBox:SetPoint("RIGHT", gatherBar, "RIGHT", 0, 0)
 
 	-- v1.0.3: recipe count lives on row 2 (right side) so row 1 is profession tabs + search only
 
 	-- 2) Summary strip
 	local bar2 = CreateFrame("Frame", nil, f)
-	bar2:SetPoint("TOPLEFT", bar1, "BOTTOMLEFT", 0, -6)
-	bar2:SetPoint("TOPRIGHT", bar1, "BOTTOMRIGHT", 0, -6)
+	bar2:SetPoint("TOPLEFT", gatherBar, "BOTTOMLEFT", 0, -6)
+	bar2:SetPoint("TOPRIGHT", gatherBar, "BOTTOMRIGHT", 0, -6)
 	bar2:SetHeight(22)
 	self.bar2 = bar2
 
@@ -514,7 +599,16 @@ function CT:Create(parent)
 
 	f:SetScript("OnSizeChanged", function()
 		CT:LayoutColumns()
-		CT:RenderVisibleRows()
+		CT.profSig = nil -- v1.0.6: re-fit profession buttons to the new width
+		CT:Refresh(true)
+	end)
+	-- v1.0.6: keep cooldown "time left" current while the tab is open (repaint visible rows every 30s)
+	local cdElapsed = 0
+	f:SetScript("OnUpdate", function(_, elapsed)
+		cdElapsed = cdElapsed + (elapsed or 0)
+		if cdElapsed < 30 then return end
+		cdElapsed = 0
+		if (CT.cdCount or 0) > 0 then CT:RenderVisibleRows() end
 	end)
 	f:Hide()
 
@@ -549,20 +643,17 @@ function CT:BuildProfPills()
 	table.sort(extra)
 	for _, p in ipairs(extra) do order[#order + 1] = p end
 
-	local sig = table.concat(order, "|")
+	local barW = self.bar1:GetWidth() or 0
+	local sig = table.concat(order, "|") .. "@" .. floor(barW)
 	if sig == self.profSig then return end
 	self.profSig = sig
 	self.profOrder = order
 
-	local list = { "all" }
-	for _, p in ipairs(order) do list[#list + 1] = p end
-	-- lay pills out left to right from the bar's left edge (not from the bar's center)
-	local px = 0
-	for _, p in ipairs(list) do
+	local function Pill(p, parent, h)
 		local b = self.profButtons[p]
 		if not b then
 			local prof = p
-			b = T.CreatePill(self.bar1, prof == "all" and "All Professions" or prof, 24, function()
+			b = T.CreatePill(parent, prof == "all" and "All Professions" or prof, h, function()
 				if NS.db.craftProf == prof and prof ~= "all" then
 					NS.db.craftProf = "all"
 				else
@@ -572,10 +663,60 @@ function CT:BuildProfPills()
 			end)
 			self.profButtons[p] = b
 		end
-		b:ClearAllPoints()
-		b:SetPoint("LEFT", self.bar1, "LEFT", px, 0)
-		px = px + b:GetWidth() + 5
-		b:Show()
+		if b.GetParent and b:GetParent() ~= parent and b.SetParent then b:SetParent(parent) end
+		return b
+	end
+
+	-- Row 1: All + crafting professions. Row 2: gathering group.
+	local craft, gather = { "all" }, {}
+	for _, p in ipairs(order) do
+		if GATHERING[p] then gather[#gather + 1] = p else craft[#craft + 1] = p end
+	end
+	-- Lay a list of pills left to right; shrink gaps (then widths) if the row is too narrow.
+	local function Lay(list, parent, x0, avail, h)
+		local btns, total = {}, 0
+		for i, p in ipairs(list) do
+			local b = Pill(p, parent, h)
+			local w = b._baseW
+			if not w then
+				-- natural width from the label (GetWidth can read 0 before the pill is anchored)
+				w = max(52, ((b.text and b.text:GetStringWidth()) or 40) + 20)
+				local gw = b:GetWidth()
+				if gw and gw > w then w = gw end
+			end
+			b._baseW = w
+			b:SetWidth(w)
+			btns[i] = b
+			total = total + w
+		end
+		local n = #btns
+		local gap = 5
+		if n > 1 and avail > 0 and total + gap * (n - 1) > avail then
+			gap = max(2, floor((avail - total) / (n - 1)))
+			if total + gap * (n - 1) > avail then
+				local scale = (avail - gap * (n - 1)) / total
+				for _, b in ipairs(btns) do b:SetWidth(max(36, floor(b._baseW * scale))) end
+			end
+		end
+		local px = x0
+		for _, b in ipairs(btns) do
+			b:ClearAllPoints()
+			b:SetPoint("LEFT", parent, "LEFT", px, 0)
+			px = px + b:GetWidth() + gap
+			b:Show()
+		end
+	end
+	Lay(craft, self.bar1, 0, barW, 24)
+	if self.gatherBar then
+		local lx = (self.gatherLbl and (self.gatherLbl:GetStringWidth() or 60) or 60) + 12
+		local searchW = (self.searchBox and self.searchBox:GetWidth()) or 180
+		local gAvail = (self.gatherBar:GetWidth() or barW) - lx - searchW - 10
+		if #gather > 0 then
+			self.gatherLbl:Show()
+			Lay(gather, self.gatherBar, lx, gAvail, 22)
+		else
+			self.gatherLbl:Hide()
+		end
 	end
 	for p, b in pairs(self.profButtons) do
 		local keep = (p == "all")
@@ -892,6 +1033,16 @@ function CT:AcquireRow(i)
 		GameTooltip:SetText(NS.QualityName(d.name, d.q))
 		GameTooltip:AddDoubleLine("Profession:", d.prof or "", 0.8, 0.75, 0.65, 1, 1, 1)
 		GameTooltip:AddDoubleLine("Type:", CDLong(d.cdDays), 0.8, 0.75, 0.65, 1, 1, 1)
+		if d.isCD and d.cdDays and d.cdDays > 0 then
+			local rem = CooldownRemaining(d)
+			if rem ~= nil then
+				if rem <= 0 then
+					GameTooltip:AddDoubleLine("Cooldown:", "Ready", 0.8, 0.75, 0.65, 0.56, 0.83, 0.58)
+				else
+					GameTooltip:AddDoubleLine("Cooldown:", FormatLeft(rem), 0.8, 0.75, 0.65, 1, 1, 1)
+				end
+			end
+		end
 		local ks = NS.IsCraftKnown and NS.IsCraftKnown(d)
 		if ks == true then
 			GameTooltip:AddDoubleLine("Known:", "Yes (learned by this character)", 0.8, 0.75, 0.65, 0.31, 0.82, 0.545)
@@ -1069,7 +1220,7 @@ function CT:RenderVisibleRows()
 			local qtyTag = (r.craftQty or 1) > 1 and (" |cff978a73x" .. r.craftQty .. "|r") or ""
 			row.nameTxt:SetText(NS.QualityName(r.name, r.q) .. qtyTag .. kmark)
 			row.profTxt:SetText("|cffcdbfa7" .. ((r.prof and r.prof ~= "") and r.prof or "Other") .. "|r")
-			row.cdTxt:SetText(CDLabel(r.cdDays))
+			row.cdTxt:SetText(CDCellText(r))
 			row.matsTxt:SetText(NS.FormatMoney(r.matsCost, true))
 			row.sellTxt:SetText(NS.FormatMoney(r.sellTotal, true))
 			row.profitTxt:SetText(ProfitColor(r.profit))
@@ -1251,9 +1402,20 @@ function CT:UpdateKnownButtons()
 	local m = self:GetKnownMode()
 	local rows = self:GetAllRows() or {}
 	local nk, nn = 0, 0
+	-- v1.0.6: counts follow the selected profession, type filter (All / Cooldowns / Crafts) and search
+	local prof = NS.db.craftProf or "all"
+	local kind = NS.db.craftKind or "all"
+	local q = self.searchText or ""
 	for _, r in ipairs(rows) do
-		local k = NS.IsCraftKnown and NS.IsCraftKnown(r)
-		if k == true then nk = nk + 1 elseif k == false then nn = nn + 1 end
+		local rp = (r.prof and r.prof ~= "") and r.prof or "Other"
+		local okProf = (prof == "all") or (rp == prof)
+		local okKind = (kind == "all") or (kind == "cooldowns" and r.isCD) or (kind == "crafts" and not r.isCD)
+		local okQ = (q == "") or (r.nameLower and r.nameLower:find(q, 1, true) ~= nil)
+			or (r.prodName and r.prodName:lower():find(q, 1, true) ~= nil)
+		if okProf and okKind and okQ then
+			local k = NS.IsCraftKnown and NS.IsCraftKnown(r)
+			if k == true then nk = nk + 1 elseif k == false then nn = nn + 1 end
+		end
 	end
 	if self.knownBtn then
 		self.knownBtn.text:SetText("Known (" .. nk .. ")")
