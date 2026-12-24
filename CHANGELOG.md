@@ -2,6 +2,22 @@
 
 All notable changes to **UmbralMarket** are documented here.
 
+## [1.1.0] - 2026-12-24
+### Added
+- **Player Gold Dashboard** as the new front page: track your gold over time in **Clean**, **Exact**, and **Bars** display modes, drag to zoom into a time range, seed history from TradeSkillMaster, and see your current gold in the window header.
+- **Customizable Item Tooltips & Settings tab:** market info on item tooltips (including vendor buy price and `% vs 7d` against the 7-day average), with toggleable `%` badges and hover explanations. In **Settings**, drag tooltip lines to reorder them and watch a live preview of the real WoW tooltip update as you go.
+- **Live in-game Auction House scanner** (`UmbralScan`) that records current Auction House prices and listed quantities from inside the game.
+- **Craft Queue:** queue recipes to craft, with a docked full-height, collapsible Auction House Shopping List (choose a list from the **Lists** dropdown, and click a reagent to search the Auction House with its quantity filled in), a docked Profession Queue panel, and an automatic Vendor Buy prompt for queued reagents that vendors sell.
+- **Inline profit overlays** inside Blizzard's Profession and Profession Trainer windows.
+- **Custom named Shopping Lists** in **Favorites** with one-click **Send to AH**.
+- **Translucent AH stock volume bars** along the bottom of the price history chart, showing how much of the item was listed on the Auction House, across all timeframes (`24h`, `3d`, `7d`, `30d`, `1y`).
+### Changed
+- **Taller Auction House detail chart**, with the `Dec 22` / `Now` axis label overlap and the cut-off `30D RANGE` label fixed.
+- **Redesigned Crafts detail card:** a compact profit box in the top-right corner with a toggleable `%` margin, a compact mini graph icon button that opens the item's price chart, and a `Queue` / `Quick Add` / `Craft` action bar.
+- **Crafts table:** columns can be moved and resized, and a **Filters** dropdown groups the sort and filter options (Sort by profit, Profitable only, Vendor net, Hide < 1 sold/day).
+- **Raid Guide:** live Auction House pricing, plus one-click **Queue** and **+ AH** buttons.
+- **Hourly history:** the updater and the private hourly feed now also record listed quantities (`id:price:listed`) so volume bars fill in over time; older `id:price` history is still read.
+
 ## [1.0.9] - 2026-12-23
 ### Fixed
 - **Chart Y-axis labels:** The gold `7d ...` label no longer overlaps the high or low price labels when the 7-day average line sits near the top or bottom of the chart. It is nudged clear (at least 14px apart) and stays inside the axis label area; on very short charts it is hidden instead.

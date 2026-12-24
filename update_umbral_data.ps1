@@ -440,7 +440,7 @@ try {
     $tracked = New-Object 'System.Collections.Generic.HashSet[int]'
     foreach ($entry in $finalItems) { [void]$tracked.Add([int]$entry.id) }
 
-    # previous snapshots: "ts|id:price,id:price,..."
+    # previous snapshots: "ts|id:price,id:price,..." (v1.1.0 also writes "id:price:listed")
     $hist = New-Object System.Collections.ArrayList   # each: @{ ts = ..; p = hashtable }
     if (Test-Path -LiteralPath $HourlyFile) {
         foreach ($ln in [System.IO.File]::ReadAllLines($HourlyFile)) {
@@ -453,7 +453,10 @@ try {
             foreach ($pair in $ln.Substring($bar + 1).Split(',')) {
                 if ($pair -eq '') { continue }
                 $c = $pair.IndexOf(':')
+                $e = $pair.IndexOf('=')
+                if ($e -ge 1 -and ($c -lt 1 -or $e -lt $c)) { $c = $e }
                 if ($c -lt 1) { continue }
+                # v1.1.0: value is "price" (legacy) or "price:listed"
                 $h[[int]$pair.Substring(0, $c)] = $pair.Substring($c + 1)
             }
             [void]$hist.Add(@{ ts = $t; p = $h })
@@ -464,7 +467,15 @@ try {
     $cur = @{}
     foreach ($entry in $finalItems) {
         $m = $entry.item.mkt
-        if ($null -ne $m -and [double]$m -gt 0) { $cur[[int]$entry.id] = (Format-LuaNum $m '0') }
+        if ($null -ne $m -and [double]$m -gt 0) {
+            $val = (Format-LuaNum $m '0')
+            # v1.1.0: append the listed count as "price:listed" when the scan has one
+            $lq = $entry.item.qty
+            if ($null -ne $lq) {
+                try { $val = $val + ':' + ([string][long][Math]::Round([double]$lq)) } catch { }
+            }
+            $cur[[int]$entry.id] = $val
+        }
     }
     [void]$hist.Add(@{ ts = $snapTs; p = $cur })
     # Optional private hourly feed: if private_feed.json exists in the state folder (or next to
@@ -528,9 +539,12 @@ try {
                     foreach ($pair in $ln.Substring($bar + 1).Split(',')) {
                         if ($pair -eq '') { continue }
                         $c = $pair.IndexOf(':')
+                        $e = $pair.IndexOf('=')
+                        if ($e -ge 1 -and ($c -lt 1 -or $e -lt $c)) { $c = $e }
                         if ($c -lt 1) { continue }
                         $iid = 0
                         if (-not [int]::TryParse($pair.Substring(0, $c), [ref]$iid)) { continue }
+                        # value is "price" (legacy) or "price:listed"
                         $h[$iid] = $pair.Substring($c + 1)
                     }
                     [void]$hist.Add(@{ ts = $t; p = $h })
@@ -580,7 +594,17 @@ try {
             $vals = New-Object System.Collections.ArrayList
             $any = $false
             foreach ($snp in $hist) {
-                if ($snp.p.ContainsKey([int]$iid)) { [void]$vals.Add($snp.p[[int]$iid]); $any = $true } else { [void]$vals.Add('false') }
+                if ($snp.p.ContainsKey([int]$iid)) {
+                    $hv = [string]$snp.p[[int]$iid]
+                    $hc = $hv.IndexOf(':')
+                    if ($hc -gt 0) {
+                        # "price:listed" -> {price,listed}; the addon reads both forms
+                        [void]$vals.Add('{' + $hv.Substring(0, $hc) + ',' + $hv.Substring($hc + 1) + '}')
+                    } else {
+                        [void]$vals.Add($hv)
+                    }
+                    $any = $true
+                } else { [void]$vals.Add('false') }
             }
             if ($any) { [void]$sb.AppendLine('      [' + $iid + '] = {' + ($vals -join ',') + '},') }
         }
