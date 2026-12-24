@@ -422,6 +422,83 @@ foreach ($entry in $finalItems) {
 }
 [void]$sb.AppendLine('  },')
 
+# ---------------------------------------------------------------------------
+# v1.0.8: hourly price snapshots for the 24h (hourly) and 3d (6-hour) charts.
+# The bulk history endpoint only has one point per day. Each refresh already downloads the
+# latest scan of the whole house (/items), so its market price of every tracked item is appended
+# to a rolling 8-day hourly history kept in the state folder, and written to UmbralData.lua as
+#   hourly = { ts = {...}, items = { [itemID] = {v1, v2, ...} } }   (false = not listed)
+# No extra API requests are made. Any problem here only skips the hourly block.
+# ---------------------------------------------------------------------------
+try {
+    $HourlyFile = Join-Path $StateDir 'umbral_hourly_history.txt'
+    $snapTs = 0
+    if ($null -ne $itemsRaw['ts']) { $snapTs = [long]$itemsRaw['ts'] }
+    if ($snapTs -le 0) { $snapTs = $nowUnix }
+    $snapTs = [long]([Math]::Floor($snapTs / 3600) * 3600)
+    $keepAfter = $snapTs - (8 * 86400)
+    $tracked = New-Object 'System.Collections.Generic.HashSet[int]'
+    foreach ($entry in $finalItems) { [void]$tracked.Add([int]$entry.id) }
+
+    # previous snapshots: "ts|id:price,id:price,..."
+    $hist = New-Object System.Collections.ArrayList   # each: @{ ts = ..; p = hashtable }
+    if (Test-Path -LiteralPath $HourlyFile) {
+        foreach ($ln in [System.IO.File]::ReadAllLines($HourlyFile)) {
+            $bar = $ln.IndexOf('|')
+            if ($bar -lt 1) { continue }
+            $t = [long]0
+            if (-not [long]::TryParse($ln.Substring(0, $bar), [ref]$t)) { continue }
+            if ($t -lt $keepAfter -or $t -gt $snapTs) { continue }
+            $h = @{}
+            foreach ($pair in $ln.Substring($bar + 1).Split(',')) {
+                if ($pair -eq '') { continue }
+                $c = $pair.IndexOf(':')
+                if ($c -lt 1) { continue }
+                $h[[int]$pair.Substring(0, $c)] = $pair.Substring($c + 1)
+            }
+            [void]$hist.Add(@{ ts = $t; p = $h })
+        }
+    }
+    # current snapshot replaces an earlier one from the same hour
+    for ($i = $hist.Count - 1; $i -ge 0; $i--) { if ([long]$hist[$i].ts -eq $snapTs) { $hist.RemoveAt($i) } }
+    $cur = @{}
+    foreach ($entry in $finalItems) {
+        $m = $entry.item.mkt
+        if ($null -ne $m -and [double]$m -gt 0) { $cur[[int]$entry.id] = (Format-LuaNum $m '0') }
+    }
+    [void]$hist.Add(@{ ts = $snapTs; p = $cur })
+    $hist = @($hist | Sort-Object -Property @{Expression={ [long]$_.ts }})
+
+    $lines = New-Object System.Collections.ArrayList
+    foreach ($snp in $hist) {
+        $parts = New-Object System.Collections.ArrayList
+        foreach ($k in $snp.p.Keys) { [void]$parts.Add(([string]$k) + ':' + $snp.p[$k]) }
+        [void]$lines.Add(([string]$snp.ts) + '|' + ($parts -join ','))
+    }
+    [System.IO.File]::WriteAllLines($HourlyFile, [string[]]$lines.ToArray())
+
+    if ($hist.Count -gt 0) {
+        $tsParts = New-Object System.Collections.ArrayList
+        foreach ($snp in $hist) { [void]$tsParts.Add([string]$snp.ts) }
+        [void]$sb.AppendLine('  hourly = {')
+        [void]$sb.AppendLine('    ts = {' + ($tsParts -join ',') + '},')
+        [void]$sb.AppendLine('    items = {')
+        $ids = @($tracked | Sort-Object)
+        foreach ($iid in $ids) {
+            $vals = New-Object System.Collections.ArrayList
+            $any = $false
+            foreach ($snp in $hist) {
+                if ($snp.p.ContainsKey([int]$iid)) { [void]$vals.Add($snp.p[[int]$iid]); $any = $true } else { [void]$vals.Add('false') }
+            }
+            if ($any) { [void]$sb.AppendLine('      [' + $iid + '] = {' + ($vals -join ',') + '},') }
+        }
+        [void]$sb.AppendLine('    },')
+        [void]$sb.AppendLine('  },')
+    }
+} catch {
+    Write-Warning "UmbralMarket hourly history skipped: $_"
+}
+
 [void]$sb.AppendLine('  recipes = {')
 foreach ($rec in $selectedRecipes) {
     $rgParts = @()
