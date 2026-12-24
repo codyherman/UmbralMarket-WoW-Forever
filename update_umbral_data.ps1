@@ -467,6 +467,98 @@ try {
         if ($null -ne $m -and [double]$m -gt 0) { $cur[[int]$entry.id] = (Format-LuaNum $m '0') }
     }
     [void]$hist.Add(@{ ts = $snapTs; p = $cur })
+    # Optional private hourly feed: if private_feed.json exists in the state folder (or next to
+    # this script) and contains a "url" (plus an optional "token"), that hourly history text file
+    # (same "<unix hour>|<itemID>:<price>,..." format) is downloaded and merged with the local
+    # snapshots, so hours missed while this PC was off are filled in. Hours already recorded
+    # locally are kept as they are. Without private_feed.json nothing changes. Any failure here
+    # (offline, bad token, bad file) only prints a warning and the local update continues.
+    try {
+        $pfPath = $null
+        $pfInState = Join-Path $StateDir 'private_feed.json'
+        if (Test-Path -LiteralPath $pfInState -PathType Leaf) {
+            $pfPath = $pfInState
+        } elseif ($PSScriptRoot) {
+            $pfNext = Join-Path $PSScriptRoot 'private_feed.json'
+            if (Test-Path -LiteralPath $pfNext -PathType Leaf) { $pfPath = $pfNext }
+        }
+        if ($pfPath) {
+            $pfUrl = ''
+            $pfToken = ''
+            $pfCfgText = [System.IO.File]::ReadAllText($pfPath)
+            $pfCfg = $Serializer.DeserializeObject($pfCfgText.TrimStart([char]0xFEFF))
+            if ($pfCfg -is [System.Collections.IDictionary]) {
+                if ($pfCfg.ContainsKey('url') -and $null -ne $pfCfg['url']) { $pfUrl = ([string]$pfCfg['url']).Trim() }
+                if ($pfCfg.ContainsKey('token') -and $null -ne $pfCfg['token']) { $pfToken = ([string]$pfCfg['token']).Trim() }
+            }
+            if ($pfUrl -ne '') {
+                $pfReq = [System.Net.HttpWebRequest][System.Net.WebRequest]::Create($pfUrl)
+                $pfReq.Method = 'GET'
+                $pfReq.Timeout = 20000
+                $pfReq.ReadWriteTimeout = 20000
+                $pfReq.UserAgent = 'UmbralMarketUpdater/1.0'
+                $pfReq.AutomaticDecompression = [System.Net.DecompressionMethods]::GZip -bor [System.Net.DecompressionMethods]::Deflate
+                if ($pfToken -ne '') { $pfReq.Headers.Add('Authorization', 'Bearer ' + $pfToken) }
+                $pfText = ''
+                $pfResp = $pfReq.GetResponse()
+                try {
+                    $pfReader = New-Object System.IO.StreamReader($pfResp.GetResponseStream(), [System.Text.Encoding]::UTF8)
+                    try { $pfText = $pfReader.ReadToEnd() } finally { $pfReader.Dispose() }
+                } finally {
+                    $pfResp.Close()
+                }
+                $pfText = ([string]$pfText).TrimStart([char]0xFEFF)
+
+                # hours already present locally (current hour included)
+                $pfHave = @{}
+                foreach ($snp in $hist) { $pfHave[[long]$snp.ts] = $true }
+                $pfKeepAfter = $snapTs - (168 * 3600)   # up to 168 hours (7 days)
+                $pfAdded = 0
+                $pfValid = 0
+                foreach ($ln in ($pfText -split "\r?\n")) {
+                    $bar = $ln.IndexOf('|')
+                    if ($bar -lt 1) { continue }
+                    $t = [long]0
+                    if (-not [long]::TryParse($ln.Substring(0, $bar).Trim(), [ref]$t)) { continue }
+                    $t = [long]([Math]::Floor($t / 3600) * 3600)
+                    $pfValid++
+                    if ($t -lt $pfKeepAfter -or $t -gt $snapTs) { continue }
+                    if ($pfHave.ContainsKey($t)) { continue }
+                    $h = @{}
+                    foreach ($pair in $ln.Substring($bar + 1).Split(',')) {
+                        if ($pair -eq '') { continue }
+                        $c = $pair.IndexOf(':')
+                        if ($c -lt 1) { continue }
+                        $iid = 0
+                        if (-not [int]::TryParse($pair.Substring(0, $c), [ref]$iid)) { continue }
+                        $h[$iid] = $pair.Substring($c + 1)
+                    }
+                    [void]$hist.Add(@{ ts = $t; p = $h })
+                    $pfHave[$t] = $true
+                    $pfAdded++
+                }
+                if ($pfValid -eq 0) { throw 'downloaded private feed contains no hourly history lines' }
+
+                # merged history: one entry per hour, within the last 168 hours
+                $pfSeen = @{}
+                $pfMerged = New-Object System.Collections.ArrayList
+                for ($i = $hist.Count - 1; $i -ge 0; $i--) {
+                    $t = [long]$hist[$i].ts
+                    if ($t -lt $pfKeepAfter) { continue }
+                    if ($pfSeen.ContainsKey($t)) { continue }
+                    $pfSeen[$t] = $true
+                    [void]$pfMerged.Add($hist[$i])
+                }
+                $hist = $pfMerged
+                Write-Host ("UmbralMarket private hourly feed: merged " + $pfAdded + " hour(s).")
+            }
+        }
+    } catch {
+        $pfMsg = [string]$_
+        if ($pfToken) { $pfMsg = $pfMsg.Replace($pfToken, '***') }
+        Write-Warning "UmbralMarket private hourly feed skipped: $pfMsg"
+    }
+
     $hist = @($hist | Sort-Object -Property @{Expression={ [long]$_.ts }})
 
     $lines = New-Object System.Collections.ArrayList
