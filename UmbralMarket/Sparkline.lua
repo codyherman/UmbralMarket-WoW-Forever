@@ -163,6 +163,28 @@ local function FmtWhen(t, hourly)
 	return date("%a %b %d", t)
 end
 
+-- v1.0.8: label of one chart point, matching the timeframe's bucket.
+local function PointWhen(p, info)
+	if not p or not p.t then return "" end
+	info = info or {}
+	local id = info.id
+	if p.now then return "Now (" .. date("%b %d, %H:%M", p.t) .. ")" end
+	if id == "24h" then
+		if p.daily then return date("%a %b %d", p.t + 43200) .. " (daily price)" end
+		local b0 = p.b0 or p.t
+		return date("%b %d, %H:00", b0) .. "-" .. date("%H:00", b0 + 3600)
+	end
+	if id == "3d" then
+		if p.daily then return date("%a %b %d", p.t + 43200) .. " (daily price)" end
+		local b0 = p.b0 or p.t
+		return date("%a %b %d, %H:%M", b0) .. "-" .. date("%H:%M", b0 + 6 * 3600)
+	end
+	if id == "7d" or id == "30d" then
+		return date("%a %b %d", (p.b0 or p.t) + 43200)
+	end
+	return FmtWhen(p.t, info.hourly)
+end
+
 function S.CreateDetailChart(parent)
 	local f = NS.Theme.CreateFrame("Frame", nil, parent)
 	NS.Theme.SkinInset(f)
@@ -199,6 +221,8 @@ function S.CreateDetailChart(parent)
 	f.lblRange:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -8, 3)
 	f.lblRange:SetTextColor(unpack(C.textMuted))
 	f.lblRange:SetJustifyH("RIGHT")
+
+	f.ticks = {}
 
 	local cursor = plot:CreateTexture(nil, "OVERLAY", nil, 2)
 	cursor:SetWidth(1)
@@ -257,6 +281,17 @@ function S.CreateDetailChart(parent)
 		return l
 	end
 
+	-- v1.0.8: small tick marks on the X axis
+	local function GetTick(idx)
+		local t = f.ticks[idx]
+		if not t then
+			t = f:CreateTexture(nil, "ARTWORK")
+			f.ticks[idx] = t
+		end
+		t:Show()
+		return t
+	end
+
 	function f:SetEmptyText(text)
 		self.emptyText = text
 	end
@@ -279,10 +314,23 @@ function S.CreateDetailChart(parent)
 			return
 		end
 		local info = self.info or {}
-		self.lblHover:SetText(string.format("|cff978a73%s history (%d pts) - hover chart for date & price|r", info.label or "7-day", #pts))
+		local unit = ({ ["24h"] = "hourly", ["3d"] = "6-hour", ["7d"] = "daily", ["30d"] = "daily", ["1y"] = "daily" })[info.id or ""]
+		local note = ""
+		if (info.id == "24h" or info.id == "3d") and not info.hourlyData then
+			note = " |cff6e6354(hourly prices build up as data refreshes)|r"
+		elseif (info.id == "24h" or info.id == "3d") and info.partial then
+			note = " |cff6e6354(hourly history still filling in)|r"
+		end
+		self.lblHover:SetText(string.format("|cff978a73%s history, %s (%d pts)%s - hover chart for time & price|r",
+			info.label or "7-day", unit or "points", #pts, note))
 		local a, b = pts[1], pts[#pts]
 		if a and b and a.t and b.t then
-			self.lblRange:SetText("|cff6e6354" .. date("%b %d", a.t) .. " - " .. date("%b %d", b.t) .. "|r")
+			if info.t0 and info.t1 then
+				local fmt = (info.id == "24h" or info.id == "3d") and "%b %d %H:%M" or "%b %d"
+				self.lblRange:SetText("|cff6e6354" .. date(fmt, info.t0) .. " - " .. date(fmt, info.t1) .. "|r")
+			else
+				self.lblRange:SetText("|cff6e6354" .. date("%b %d", a.t) .. " - " .. date("%b %d", b.t) .. "|r")
+			end
 		else
 			self.lblRange:SetText("")
 		end
@@ -293,6 +341,7 @@ function S.CreateDetailChart(parent)
 		HidePool(self.dashes)
 		HidePool(self.dots)
 		HidePool(self.xlabels)
+		HidePool(self.ticks)
 		self.cursor:Hide()
 		self.hoverDot:Hide()
 		self.scale = nil
@@ -331,15 +380,27 @@ function S.CreateDetailChart(parent)
 		hi = hi + span * 0.08
 		span = hi - lo
 
+		-- v1.0.8: the X axis spans the whole selected window (info.t0 .. info.t1) so each timeframe is a
+		-- real timeline of that period, not a zoom on the last few points of the full chart.
+		local info0 = self.info or {}
 		local tmin, tmax = pts[1].t or 1, pts[#pts].t or #pts
+		if info0.t0 and info0.t1 and info0.t1 > info0.t0 then
+			tmin, tmax = info0.t0, info0.t1
+			if pts[1].t and pts[1].t < tmin then tmin = pts[1].t end
+		end
 		if not tmin or not tmax or tmax <= tmin then
 			tmin, tmax = 0, max(1, #pts - 1)
 		end
 
+		local function TX(t)
+			local x = ((t - tmin) / (tmax - tmin)) * pw
+			if x < 0 then x = 0 elseif x > pw then x = pw end
+			return x
+		end
 		local function X(i)
 			local t = pts[i].t
 			if not t or tmax <= tmin then return ((i - 1) / max(1, #pts - 1)) * pw end
-			return ((t - tmin) / (tmax - tmin)) * pw
+			return TX(t)
 		end
 		local function Y(v)
 			return ((v - lo) / span) * ph
@@ -423,25 +484,75 @@ function S.CreateDetailChart(parent)
 			lx, ly = nx, ny
 		end
 
-		-- Date labels under the plot (first, middle, last)
+		-- X axis labels: timeframe ticks from the engine (v1.0.8), else first / middle / last point
 		local hourly = self.info and self.info.hourly
-		local picks = { 1 }
-		if n >= 5 then picks[#picks + 1] = floor(n / 2) + 1 end
-		if n >= 2 then picks[#picks + 1] = n end
-		for k, idx in ipairs(picks) do
-			local p = pts[idx]
-			if p and p.t then
-				local lab = GetXLabel(k)
-				lab:ClearAllPoints()
-				local x = X(idx)
-				local text = p.now and "Now" or (hourly and date("%H:%M", p.t) or date("%b %d", p.t))
-				lab:SetText(text)
-				if idx == 1 then
-					lab:SetPoint("TOPLEFT", self.plot, "BOTTOMLEFT", 0, -3)
-				elseif idx == n then
-					lab:SetPoint("TOPRIGHT", self.plot, "BOTTOMRIGHT", 0, -3)
-				else
-					lab:SetPoint("TOP", self.plot, "BOTTOMLEFT", x, -3)
+		local ticks = self.info and self.info.ticks
+		if ticks and #ticks > 0 and info0.t0 then
+			local li, ti = 0, 0
+			local placed = {} -- label centers already used, to skip labels that would collide
+			local lastDay
+			for _, tk in ipairs(ticks) do
+				if tk.t >= tmin and tk.t <= tmax then
+					local x = TX(tk.t)
+					ti = ti + 1
+					local mark = GetTick(ti)
+					mark:SetColorTexture(C.textMuted[1], C.textMuted[2], C.textMuted[3], tk.major and 0.8 or 0.35)
+					mark:ClearAllPoints()
+					mark:SetPoint("TOP", self.plot, "BOTTOMLEFT", x, 0)
+					mark:SetSize(1, tk.major and 4 or 2)
+					local text = tk.label
+					if text and info0.id == "24h" then
+						local day = date("%b %d", tk.t)
+						if day ~= lastDay then text = day .. " " .. text end
+						lastDay = day
+					end
+					if text and tk.major then
+						local half = #text * 3 + 4
+						local cx = x
+						if cx - half < 0 then cx = half end
+						if cx + half > pw then cx = pw - half end
+						local clash = false
+						for _, q in ipairs(placed) do
+							if math.abs(q[1] - cx) < q[2] + half then clash = true; break end
+						end
+						-- keep clear of the "Now" label at the right edge
+						if pw - x < 26 then clash = true end
+						if not clash then
+							li = li + 1
+							local lab = GetXLabel(li)
+							lab:ClearAllPoints()
+							lab:SetText(text)
+							lab:SetPoint("TOP", self.plot, "BOTTOMLEFT", cx, -5)
+							placed[#placed + 1] = { cx, half }
+						end
+					end
+				end
+			end
+			-- "Now" at the right edge of the window
+			li = li + 1
+			local lab = GetXLabel(li)
+			lab:ClearAllPoints()
+			lab:SetText("Now")
+			lab:SetPoint("TOPRIGHT", self.plot, "BOTTOMRIGHT", 0, -5)
+		else
+			local picks = { 1 }
+			if n >= 5 then picks[#picks + 1] = floor(n / 2) + 1 end
+			if n >= 2 then picks[#picks + 1] = n end
+			for k, idx in ipairs(picks) do
+				local p = pts[idx]
+				if p and p.t then
+					local lab = GetXLabel(k)
+					lab:ClearAllPoints()
+					local x = X(idx)
+					local text = p.now and "Now" or (hourly and date("%H:%M", p.t) or date("%b %d", p.t))
+					lab:SetText(text)
+					if idx == 1 then
+						lab:SetPoint("TOPLEFT", self.plot, "BOTTOMLEFT", 0, -3)
+					elseif idx == n then
+						lab:SetPoint("TOPRIGHT", self.plot, "BOTTOMRIGHT", 0, -3)
+					else
+						lab:SetPoint("TOP", self.plot, "BOTTOMLEFT", x, -3)
+					end
 				end
 			end
 		end
@@ -478,6 +589,12 @@ function S.CreateDetailChart(parent)
 			if not bd or d < bd then best, bd = i, d end
 		end
 		if not best then return end
+		-- v1.0.8: nothing changed since the last frame -> skip the redraw / tooltip rebuild
+		if self.hoverIdx == best and self.hoverPts == pts and self.cursor:IsShown()
+			and (not GameTooltip or GameTooltip:IsOwned(plot)) then
+			return
+		end
+		self.hoverPts = pts
 		self.hoverIdx = best
 		local p = pts[best]
 		local px = self.scale.X(best)
@@ -492,8 +609,7 @@ function S.CreateDetailChart(parent)
 		self.hoverDot:SetPoint("CENTER", plot, "BOTTOMLEFT", px, py)
 		self.hoverDot:Show()
 
-		local hourly = self.info and self.info.hourly
-		local whenStr = p.now and ("Now (" .. date("%b %d, %H:%M", p.t) .. ")") or FmtWhen(p.t, hourly)
+		local whenStr = PointWhen(p, self.info)
 		local diffStr = ""
 		if self.weekMed and self.weekMed > 0 then
 			diffStr = "  (" .. NS.FormatPct((p.v / self.weekMed) - 1, true) .. " vs 7d)"

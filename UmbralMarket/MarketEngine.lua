@@ -56,6 +56,8 @@ local function ComputeTrendTag(series7, nowPrice, weekMed, pct)
 end
 
 function E:Build()
+	-- v1.0.8: keep an hourly price snapshot history for the 24h / 3d charts
+	if self.RecordHourlySnapshot then pcall(self.RecordHourlySnapshot, self, UmbralMarketData) end
 	local raw = UmbralMarketData
 	if not raw or not raw.items then
 		self.ready = false
@@ -321,11 +323,30 @@ end
 -- The latest Umbral scan (meta.ts) is appended as the "Now" point.
 -- If a future data file carries hourly points (item.hh / item.hourly, or raw.hourly[itemID]), they are
 -- merged in and preferred for the short 24h / 3d windows.
+-- v1.0.8: compact hourly snapshots written by update_umbral_data.ps1 (one price per item per hourly
+-- refresh, kept for 8 days): raw.hourly = { ts = {t1, t2, ...}, items = { [itemID] = {v1, v2, ...} } }
+-- (false = not listed at that snapshot). Plus hourly snapshots the addon records itself in
+-- UmbralMarketDB.hourlySnap while you play (same layout).
+local function CompactHourly(h, id, add)
+	if type(h) ~= "table" or type(h.ts) ~= "table" or type(h.items) ~= "table" then return end
+	local series = h.items[id]
+	if type(series) ~= "table" then return end
+	for i = 1, #h.ts do
+		local t, v = h.ts[i], series[i]
+		if type(t) == "number" and type(v) == "number" and v > 0 then add(t, v) end
+	end
+end
+
 local function CollectHourly(raw, r)
 	local src = r.hh or r.hourly
-	if not src and type(raw.hourly) == "table" then src = raw.hourly[r.id] end
-	if type(src) ~= "table" then return nil end
-	local out = {}
+	if not src and type(raw.hourly) == "table" and type(raw.hourly.ts) ~= "table" then src = raw.hourly[r.id] end
+	local out, seen = {}, {}
+	local function add(t, v)
+		if seen[t] then return end
+		seen[t] = true
+		out[#out + 1] = { t = t, v = v, hourly = true }
+	end
+	if type(src) == "table" then
 	for k, pt in pairs(src) do
 		local t, v
 		if type(pt) == "table" then
@@ -334,13 +355,58 @@ local function CollectHourly(raw, r)
 		elseif type(pt) == "number" and type(k) == "number" and k > 1e9 then
 			t, v = k, pt
 		end
-		if type(t) == "number" and type(v) == "number" and v > 0 then
-			out[#out + 1] = { t = t, v = v, hourly = true }
-		end
+		if type(t) == "number" and type(v) == "number" and v > 0 then add(t, v) end
 	end
+	end
+	CompactHourly(raw.hourly, r.id, add)
+	CompactHourly(NS.db and NS.db.hourlySnap, r.id, add)
 	if #out == 0 then return nil end
 	table.sort(out, function(a, b) return a.t < b.t end)
 	return out
+end
+
+-- v1.0.8: remember this hourly scan's market price of every tracked item in SavedVariables, so the
+-- 24h / 3d charts get hourly points even before the updater has written its own hourly history.
+local HOURLY_KEEP = 8 * 86400
+function E:RecordHourlySnapshot(raw)
+	local db = NS.db
+	if type(db) ~= "table" or type(raw) ~= "table" or type(raw.items) ~= "table" then return false end
+	local ts = raw.meta and (raw.meta.ts or raw.meta.scanned)
+	if type(ts) ~= "number" or ts <= 0 then return false end
+	local h = db.hourlySnap
+	if type(h) ~= "table" or type(h.ts) ~= "table" or type(h.items) ~= "table" then
+		h = { ts = {}, items = {} }
+		db.hourlySnap = h
+	end
+	for _, t in ipairs(h.ts) do if t == ts then return false end end
+	local n = #h.ts
+	if n > 0 and ts < h.ts[n] then return false end -- older data than what is stored
+	h.ts[n + 1] = ts
+	for id, r in pairs(raw.items) do
+		if type(id) == "number" and type(r) == "table" then
+			local series = h.items[id]
+			if type(series) ~= "table" then series = {}; h.items[id] = series end
+			for i = #series + 1, n do series[i] = false end
+			series[n + 1] = (type(r.mkt) == "number" and r.mkt > 0) and r.mkt or false
+		end
+	end
+	for id, series in pairs(h.items) do
+		if type(series) ~= "table" then h.items[id] = nil
+		else for i = #series + 1, n + 1 do series[i] = false end end
+	end
+	-- drop snapshots older than 8 days (and items that vanished)
+	local drop = 0
+	while drop < #h.ts and h.ts[drop + 1] < ts - HOURLY_KEEP do drop = drop + 1 end
+	if drop > 0 then
+		for i = 1, #h.ts - drop do h.ts[i] = h.ts[i + drop] end
+		for i = #h.ts, #h.ts - drop + 1, -1 do h.ts[i] = nil end
+		for _, series in pairs(h.items) do
+			local m = #series
+			for i = 1, m - drop do series[i] = series[i + drop] end
+			for i = m, m - drop + 1, -1 do series[i] = nil end
+		end
+	end
+	return true
 end
 
 function E:BuildHistory(item, r, raw)
@@ -377,7 +443,85 @@ E.RANGES = {
 }
 E.RANGE_ORDER = { "24h", "3d", "7d", "30d", "1y" }
 
--- Returns points ({t=, v=, q=, now=}), stats { lo, hi, avg, first, last, change, n }, info { hourly=, label= }
+-- v1.0.8: every timeframe builds its own bucketed timeline for that window instead of zooming the
+-- full daily chart:
+--   24h: hourly buckets (up to 24)      3d: 6-hour buckets (up to 12)
+--   7d:  daily buckets (up to 7)       30d: daily buckets (up to 30)
+--   1y:  daily points (unchanged)
+-- Each bucket holds the last price seen inside it; the latest scan ("Now") ends the line.
+-- Hourly buckets use hourly snapshots when the data has them (raw.hourly from the updater, or
+-- UmbralMarketDB.hourlySnap recorded in game). Buckets without data stay empty (no invented prices).
+local function LocalOffset(t)
+	if type(date) ~= "function" or not t then return 0 end
+	local ok, l = pcall(date, "*t", t)
+	local ok2, u = pcall(date, "!*t", t)
+	if not ok or not ok2 or type(l) ~= "table" or type(u) ~= "table" then return 0 end
+	local d = ((l.hour or 0) * 3600 + (l.min or 0) * 60 + (l.sec or 0))
+		- ((u.hour or 0) * 3600 + (u.min or 0) * 60 + (u.sec or 0))
+	local dd = (l.yday or 0) - (u.yday or 0)
+	if dd > 1 then dd = -1 elseif dd < -1 then dd = 1 end
+	return d + dd * 86400
+end
+E.LocalOffset = LocalOffset
+
+local function BucketStart(t, size, off)
+	return floor((t + off) / size) * size - off
+end
+
+E.BUCKETS = {
+	["24h"] = { size = 3600,     tick = 3600,  label = 3 * 3600,  kind = "hour" },
+	["3d"]  = { size = 6 * 3600,  tick = 6 * 3600, label = 86400, kind = "6h" },
+	["7d"]  = { size = 86400,     tick = 86400, label = 86400,    kind = "day" },
+	["30d"] = { size = 86400,     tick = 86400, label = 5 * 86400, kind = "day" },
+}
+
+-- X-axis ticks across [t0, t1]: { { t=, label=, major= } }
+local function BuildTicks(rangeId, t0, t1, off)
+	local B = E.BUCKETS[rangeId]
+	local ticks = {}
+	if not B then
+		-- 1y: one tick per month (1st of each month, local time)
+		if type(date) == "function" then
+			local ok, d = pcall(date, "*t", t0)
+			if ok and type(d) == "table" then
+				local y, m = d.year, d.month
+				for _ = 1, 14 do
+					m = m + 1
+					if m > 12 then m = 1; y = y + 1 end
+					-- os.time reads the table as local time = local midnight of the 1st
+					local ok2, ts = pcall(os.time, { year = y, month = m, day = 1, hour = 0, min = 0, sec = 0 })
+					if not ok2 or type(ts) ~= "number" or ts > t1 then break end
+					ticks[#ticks + 1] = { t = ts, label = date("%b", ts), major = true }
+				end
+			end
+		end
+		return ticks
+	end
+	local t = BucketStart(t0, B.tick, off)
+	if t < t0 then t = t + B.tick end
+	while t <= t1 do
+		local major, label
+		if B.kind == "hour" then
+			local lh = floor((t + off) / 3600) % 24
+			major = (lh % 3 == 0)
+			if major then label = date("%H:%M", t) end
+		elseif B.kind == "6h" then
+			local lh = floor((t + off) / 3600) % 24
+			major = (lh == 0)
+			label = major and date("%a %d", t) or date("%H:%M", t)
+		else
+			major = true
+			label = date("%b %d", t + 43200) -- daily buckets are stamped at their start; label by that day
+		end
+		ticks[#ticks + 1] = { t = t, label = label, major = major }
+		t = t + B.tick
+	end
+	return ticks
+end
+E.BuildTicks = BuildTicks
+
+-- Returns points ({t=, v=, q=, now=, b0=, b1=}), stats { lo, hi, avg, first, last, change, n },
+-- info { hourly=, label=, id=, t0=, t1=, bucket=, ticks=, hourlyData=, partial= }
 function E:GetRangeSeries(item, rangeId)
 	rangeId = (rangeId and self.RANGES[rangeId]) and rangeId or "7d"
 	local R = self.RANGES[rangeId]
@@ -392,35 +536,88 @@ function E:GetRangeSeries(item, rangeId)
 		end
 	end
 	local nowT = item.nowT or 0
-	local cutoff = nowT - R.secs
-	local useHourly = (R.short and item.hourly and #item.hourly > 0) and true or false
-	local src = {}
-	if useHourly then
-		for _, p in ipairs(item.hourly) do
-			if p.t >= cutoff and p.t <= nowT + 3600 then src[#src + 1] = p end
-		end
-	end
-	if #src < 2 then
-		useHourly = false
-		src = {}
+	local np = item.nowPoint
+	local B = E.BUCKETS[rangeId]
+	local src, useHourly, hourlyData, partial = {}, false, false, false
+
+	if not B then
+		-- 1y / anything unbucketed: daily points inside the window (previous behaviour)
+		local cutoff = nowT - R.secs
 		for _, p in ipairs(item.daily or {}) do
-			-- daily stamps are day starts; allow the day that overlaps the cutoff
 			if p.t >= cutoff - 43200 then src[#src + 1] = p end
 		end
-	end
-	local np = item.nowPoint
-	if np then
-		local last = src[#src]
-		if not last or np.t > last.t then src[#src + 1] = np end
-	end
-	-- guarantee at least 2 points so a line renders: fall back to the most recent available points
-	if #src < 2 then
-		local all = {}
-		for _, p in ipairs(item.daily or {}) do all[#all + 1] = p end
-		if np and (not all[#all] or np.t > all[#all].t) then all[#all + 1] = np end
-		local want = (rangeId == "3d") and 4 or 2
-		src = {}
-		for i = max(1, #all - want + 1), #all do src[#src + 1] = all[i] end
+		if np and (not src[#src] or np.t > src[#src].t) then src[#src + 1] = np end
+	else
+		local off = LocalOffset(nowT)
+		local t1 = nowT
+		local t0 = nowT - R.secs
+		local size = B.size
+		local samples = {}
+		local hs = {}
+		if size < 86400 then
+			-- hourly / 6-hour buckets from hourly snapshots
+			for _, p in ipairs(item.hourly or {}) do
+				if p.t >= t0 and p.t <= t1 then hs[#hs + 1] = p end
+			end
+			-- a single snapshot (the latest scan, same as "Now") is not an hourly history yet
+			if #hs >= 2 then
+				useHourly, hourlyData = true, true
+				for _, p in ipairs(hs) do samples[#samples + 1] = p end
+			end
+		end
+		-- daily points: the bucket source for 7d / 30d, and a stand-in for 24h / 3d buckets that have
+		-- no hourly snapshot yet (a daily point sits at 00:00 UTC, the start of its UTC day).
+		-- Stand-in daily points are only used before the first hourly snapshot.
+		local firstHourly = hourlyData and hs[1].t or nil
+		for _, p in ipairs(item.daily or {}) do
+			if size >= 86400 then
+				-- days whose day-start lies inside the window (7 daily points for 7d, 30 for 30d)
+				if p.t >= t0 and p.t <= t1 then samples[#samples + 1] = p end
+			elseif (not hourlyData) or (p.t + 86400 <= firstHourly) then
+				if p.t + 86400 > t0 and p.t <= t1 then
+					samples[#samples + 1] = { t = max(p.t, t0), v = p.v, q = p.q, daily = true, dayT = p.t }
+				end
+			end
+		end
+		table.sort(samples, function(a, b) return a.t < b.t end)
+		local byBucket, order = {}, {}
+		for _, p in ipairs(samples) do
+			local bs
+			if size >= 86400 then
+				bs = p.t -- daily history stamps are day starts (00:00 UTC)
+			else
+				bs = BucketStart(p.t, size, off)
+			end
+			local cur = byBucket[bs]
+			if not cur then
+				cur = { t = p.t, v = p.v, q = p.q, b0 = bs, b1 = bs + size, daily = p.daily }
+				byBucket[bs] = cur
+				order[#order + 1] = bs
+			else
+				cur.t, cur.v, cur.q = p.t, p.v, p.q -- last sample in the bucket
+			end
+		end
+		table.sort(order)
+		for _, bs in ipairs(order) do src[#src + 1] = byBucket[bs] end
+		if np then
+			local bs = (size >= 86400) and BucketStart(np.t, 86400, 0) or BucketStart(np.t, size, off)
+			local last = src[#src]
+			-- hourly buckets: "Now" replaces the last hourly sample of the current bucket; daily buckets
+			-- keep the day's history point and add "Now" after it (as before)
+			if size < 86400 and last and last.b0 == bs and not last.daily then
+				last.t, last.v, last.now = np.t, np.v, true
+			elseif not last or np.t > last.t then
+				src[#src + 1] = { t = np.t, v = np.v, now = true, b0 = bs, b1 = bs + size }
+			else
+				-- now is older than the last daily stamp? keep it as the end point anyway
+				src[#src + 1] = { t = np.t, v = np.v, now = true, b0 = bs, b1 = bs + size }
+			end
+		end
+		if size < 86400 and not hourlyData then partial = true end
+		if size < 86400 and hourlyData then
+			local first = src[1]
+			if first and first.t > t0 + size then partial = true end
+		end
 	end
 
 	local st = { n = #src }
@@ -435,7 +632,14 @@ function E:GetRangeSeries(item, rangeId)
 		st.first, st.last = src[1].v, src[#src].v
 		if st.first > 0 then st.change = (st.last / st.first) - 1 end
 	end
-	return src, st, { hourly = useHourly, label = R.label, id = rangeId }
+	local info = { hourly = useHourly, label = R.label, id = rangeId, hourlyData = hourlyData, partial = partial }
+	if nowT > 0 and B then
+		info.t1 = nowT
+		info.t0 = nowT - R.secs
+		info.bucket = B and B.size or 86400
+		info.ticks = BuildTicks(rangeId, info.t0, info.t1, LocalOffset(nowT))
+	end
+	return src, st, info
 end
 
 function E:GetRaidItemPrice(itemId)

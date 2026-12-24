@@ -1,7 +1,7 @@
 -- Core namespace, Umbral Market bronze-and-gold palette, formatters, SavedVariables, and slash commands.
 local ADDON_NAME, NS = ...
 NS.name = ADDON_NAME
-NS.version = "1.0.7"
+NS.version = "1.0.8"
 
 local floor, abs, max, min = math.floor, math.abs, math.max, math.min
 
@@ -667,7 +667,17 @@ local function SpellKnownTrue(spell)
 end
 
 -- Professions the character has, from GetProfessions / GetProfessionInfo (canonical names). nil if unknown.
-function NS.GetPlayerProfessions()
+-- v1.0.8: the profession / skill-line scan is cached. It used to run again for every known-recipe
+-- check, and the recipe-row tooltip ran thousands of those checks on every mouseover (about 150,000
+-- GetSkillLineInfo calls per hover), which froze the game while moving between recipes.
+local profCache, profCacheSet, profCacheAt = false, nil, nil
+local PROF_CACHE_SECS = 2
+function NS.InvalidateKnownCache()
+	profCache = false
+	NS.knownEpoch = (NS.knownEpoch or 0) + 1
+end
+
+local function ComputePlayerProfessions()
 	local set, any = {}, false
 	local function Add(name)
 		if type(name) ~= "string" or name == "" then return end
@@ -714,6 +724,17 @@ function NS.GetPlayerProfessions()
 		end
 	end
 	if not any then return nil end
+	return set
+end
+
+function NS.GetPlayerProfessions()
+	local now = (GetTime and GetTime()) or 0
+	if profCache and profCacheAt and now >= profCacheAt and (now - profCacheAt) < PROF_CACHE_SECS then
+		return profCacheSet
+	end
+	local set = ComputePlayerProfessions()
+	-- only cache a real answer; nil means the APIs were not ready yet
+	if set then profCache, profCacheSet, profCacheAt = true, set, now else profCache = false end
 	return set
 end
 
@@ -1161,6 +1182,7 @@ end
 -- Runs every available scan. Returns true if anything changed.
 function NS.ScanAllKnown()
 	if not NS.db then return false end
+	if NS.InvalidateKnownCache then NS.InvalidateKnownCache() end -- v1.0.8: fresh profession + known lookups
 	if NS.UpdateCurrentCharMeta then pcall(NS.UpdateCurrentCharMeta) end
 	local a = NS.ScanKnownSpells()
 	local b = NS.ScanTradeSkillUI()
@@ -1579,6 +1601,7 @@ local function MaterializeSelection()
 end
 
 function NS.SetCharSelectedForCrafts(charKey, enabled)
+	NS.knownEpoch = (NS.knownEpoch or 0) + 1 -- v1.0.8
 	if not charKey or not NS.db then return end
 	local t = MaterializeSelection()
 	t[charKey] = enabled and true or nil
@@ -1589,14 +1612,33 @@ function NS.ToggleCharSelectedForCrafts(charKey)
 end
 
 function NS.SelectAllCraftChars()
+	NS.knownEpoch = (NS.knownEpoch or 0) + 1 -- v1.0.8
 	if NS.db then NS.db.craftsAltMode = "all" end
 end
 
 function NS.SelectCurrentCraftCharOnly()
+	NS.knownEpoch = (NS.knownEpoch or 0) + 1 -- v1.0.8
 	if NS.db then NS.db.craftsAltMode = "current" end
 end
 
+-- v1.0.8: cache of derived per-character lookups (selected characters, known status per recipe,
+-- known-by lists, character list). Invalidated by NS.InvalidateKnownCache (every known-recipe scan)
+-- and by any Toons selection change. Time-limited as a safety net for anything else that edits the
+-- saved known data (e.g. CraftProfit rewriting its learned list).
+NS.knownEpoch = NS.knownEpoch or 0
+local KC_TTL = 5
+local kc = { epoch = -1, at = nil }
+local function KC()
+	local now = (GetTime and GetTime()) or 0
+	if kc.epoch ~= NS.knownEpoch or not kc.at or now < kc.at or (now - kc.at) >= KC_TTL then
+		kc = { epoch = NS.knownEpoch, at = now }
+	end
+	return kc
+end
+
 local function SelectedChars()
+	local cc = KC()
+	if cc.sel then return cc.sel[1], cc.sel[2], cc.sel[3] end
 	local index, cur = CharIndex()
 	local list = {}
 	for key, c in pairs(index) do
@@ -1606,28 +1648,45 @@ local function SelectedChars()
 		if (a.key == cur) ~= (b.key == cur) then return a.key == cur end
 		return tostring(a.key) < tostring(b.key)
 	end)
+	cc.sel = { list, index, cur }
 	return list, index, cur
 end
 
 -- Known by ANY selected character; false when none know it and at least one selected
 -- character can tell; nil otherwise.
+local NILK = {}
 function NS.IsCraftKnown(row)
 	if not row then return nil end
+	local cc = KC()
+	local memo = cc.known
+	if not memo then memo = {}; cc.known = memo end
+	local hit = memo[row]
+	if hit ~= nil then
+		if hit == NILK then return nil end
+		return hit
+	end
 	local list, _, cur = SelectedChars()
 	local anyInfo = false
 	for _, c in ipairs(list) do
 		local k = CharKnown(row, c, cur)
-		if k == true then return true end
+		if k == true then memo[row] = true; return true end
 		if k == false then anyInfo = true end
 	end
-	if anyInfo then return false end
-	return nil
+	local res
+	if anyInfo then res = false end
+	memo[row] = (res == nil) and NILK or res
+	return res
 end
 
 -- Characters that know "row" ({ key, displayName, class, isCurrent }); selectedOnly limits to checked ones.
 function NS.GetCraftKnownBy(row, selectedOnly)
 	local out = {}
 	if not row then return out end
+	local cc = KC()
+	local mk = selectedOnly and "bySel" or "byAll"
+	local memo = cc[mk]
+	if not memo then memo = {}; cc[mk] = memo end
+	if memo[row] then return memo[row] end
 	local index, cur = CharIndex()
 	local multi = MultiRealm(index)
 	local list = {}
@@ -1644,6 +1703,7 @@ function NS.GetCraftKnownBy(row, selectedOnly)
 				class = c.store and c.store.class, isCurrent = c.key == cur }
 		end
 	end
+	memo[row] = out
 	return out
 end
 
@@ -1712,6 +1772,8 @@ end
 
 -- Sorted list of characters: current first, then alts alphabetically.
 function NS.GetKnownCharacters()
+	local ccm = KC()
+	if ccm.chars then return ccm.chars end
 	local index, cur = CharIndex()
 	local multi = MultiRealm(index)
 	local rows = AllCraftRows()
@@ -1746,6 +1808,7 @@ function NS.GetKnownCharacters()
 		if an ~= bn then return an < bn end
 		return a.key < b.key
 	end)
+	ccm.chars = out
 	return out
 end
 
