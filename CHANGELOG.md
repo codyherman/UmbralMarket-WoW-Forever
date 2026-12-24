@@ -2,6 +2,12 @@
 
 All notable changes to **UmbralMarket** are documented here.
 
+## [1.0.9] - 2026-12-23
+### Fixed
+- **Chart Y-axis labels:** The gold `7d ...` label no longer overlaps the high or low price labels when the 7-day average line sits near the top or bottom of the chart. It is nudged clear (at least 14px apart) and stays inside the axis label area; on very short charts it is hidden instead.
+- **Chart footer overlap:** The chart footer text is shortened (e.g. `24h hourly (3 pts, building up) - hover for details`) and its right edge is anchored 12px before the date range label, so the two never overlap, even on narrow windows.
+- **Favorites counter:** The Favorites header now counts merged `Market + Craft` favorites separately and lists only non-zero parts (e.g. `2 favorites (2 market & craft)` or `4 favorites (1 market, 1 craft, 2 market & craft)`), instead of showing `0 crafts` for merged items.
+
 ## [1.0.8] - 2026-12-23
 ### Fixed
 - **Recipe hover stutter:** Cached profession, skill-line, and multi-character known-recipe lookups in **Cooldowns & Crafts**, eliminating mouseover hitching when moving across recipe rows (~530 ms down to ~0.2 ms per hover).
