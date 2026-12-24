@@ -1,7 +1,7 @@
 -- Core namespace, Umbral Market bronze-and-gold palette, formatters, SavedVariables, and slash commands.
 local ADDON_NAME, NS = ...
 NS.name = ADDON_NAME
-NS.version = "1.0.8"
+NS.version = "1.0.9"
 
 local floor, abs, max, min = math.floor, math.abs, math.max, math.min
 

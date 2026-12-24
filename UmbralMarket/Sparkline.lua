@@ -216,11 +216,14 @@ function S.CreateDetailChart(parent)
 	f.lblHover:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 8, 3)
 	f.lblHover:SetTextColor(unpack(C.textDim))
 	f.lblHover:SetJustifyH("LEFT")
+	f.lblHover:SetWordWrap(false)
 
 	f.lblRange = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
 	f.lblRange:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -8, 3)
 	f.lblRange:SetTextColor(unpack(C.textMuted))
 	f.lblRange:SetJustifyH("RIGHT")
+	-- v1.0.9: the right edge stops 12px before the date range label, so the footer text can never run over it
+	f.lblHover:SetPoint("RIGHT", f.lblRange, "LEFT", -12, 0)
 
 	f.ticks = {}
 
@@ -314,15 +317,18 @@ function S.CreateDetailChart(parent)
 			return
 		end
 		local info = self.info or {}
-		local unit = ({ ["24h"] = "hourly", ["3d"] = "6-hour", ["7d"] = "daily", ["30d"] = "daily", ["1y"] = "daily" })[info.id or ""]
+		local id = info.id or ""
+		-- v1.0.9: short, crisp footer text (was "24-hour history, hourly (3 pts) (hourly prices build up ...) - hover chart for time & price")
+		local short = ({ ["24h"] = "24h", ["3d"] = "3d", ["7d"] = "7d", ["30d"] = "30d", ["1y"] = "1y" })[id] or (info.label or "7d")
+		local unit = ({ ["24h"] = "hourly", ["3d"] = "6-hour", ["7d"] = "daily", ["30d"] = "daily", ["1y"] = "daily" })[id]
 		local note = ""
-		if (info.id == "24h" or info.id == "3d") and not info.hourlyData then
-			note = " |cff6e6354(hourly prices build up as data refreshes)|r"
-		elseif (info.id == "24h" or info.id == "3d") and info.partial then
-			note = " |cff6e6354(hourly history still filling in)|r"
+		if (id == "24h" or id == "3d") and not info.hourlyData then
+			note = ", building up"
+		elseif (id == "24h" or id == "3d") and info.partial then
+			note = ", filling in"
 		end
-		self.lblHover:SetText(string.format("|cff978a73%s history, %s (%d pts)%s - hover chart for time & price|r",
-			info.label or "7-day", unit or "points", #pts, note))
+		self.lblHover:SetText(string.format("|cff978a73%s %s (%d pts%s) - hover for details|r",
+			short, unit or "points", #pts, note))
 		local a, b = pts[1], pts[#pts]
 		if a and b and a.t and b.t then
 			if info.t0 and info.t1 then
@@ -334,6 +340,45 @@ function S.CreateDetailChart(parent)
 		else
 			self.lblRange:SetText("")
 		end
+	end
+
+	-- v1.0.9: keep the "7d ..." label from overlapping the high / low axis labels.
+	-- wy = vertical position (px from the plot bottom) of the 7d dashed line, or nil when there is none.
+	function f:PlaceMidLabel(wy)
+		local mid = self.lblMid
+		if wy == nil or not self.weekMed or self.weekMed <= 0 then
+			mid:Show()
+			return
+		end
+		local ph = self.plot:GetHeight() or 0
+		local function LH(fs)
+			local h = fs.GetStringHeight and fs:GetStringHeight()
+			if not h or h < 4 then h = 12 end
+			return h
+		end
+		local SEP = 14 -- minimum distance between label centers (labels are ~10-12px tall)
+		-- label centers, measured from the plot bottom (lblHi: TOPLEFT +2, lblLo: BOTTOMLEFT -2)
+		local hiC = ph + 2 - LH(self.lblHi) / 2
+		local loC = -2 + LH(self.lblLo) / 2
+		local half = LH(mid) / 2
+		local loBound, hiBound = half - 2, ph + 2 - half -- keep the label inside the axis label band
+		local y = wy
+		if hiC - loC < SEP * 2 or hiBound - loBound < SEP * 2 then
+			-- plot too short to fit three separate labels: hide it (the 7d value stays on the dashed line / hover)
+			mid:Hide()
+			return
+		end
+		if y - loC < SEP then y = loC + SEP end
+		if hiC - y < SEP then y = hiC - SEP end
+		if y < loBound then y = loBound end
+		if y > hiBound then y = hiBound end
+		if y - loC < SEP - 0.01 or hiC - y < SEP - 0.01 then
+			mid:Hide()
+			return
+		end
+		mid:Show()
+		mid:ClearAllPoints()
+		mid:SetPoint("RIGHT", self.plot, "BOTTOMLEFT", -6, y)
 	end
 
 	function f:Redraw()
@@ -409,9 +454,10 @@ function S.CreateDetailChart(parent)
 
 		self.lblHi:SetText(NS.FormatMoney(hi, true))
 		self.lblLo:SetText(NS.FormatMoney(lo, true))
+		local wy -- v1.0.9: hoisted so PlaceMidLabel can use it
 		if self.weekMed and self.weekMed > 0 then
 			self.lblMid:SetText("7d " .. NS.FormatMoney(self.weekMed, true))
-			local wy = Y(self.weekMed)
+			wy = Y(self.weekMed)
 			self.lblMid:ClearAllPoints()
 			self.lblMid:SetPoint("RIGHT", self.plot, "BOTTOMLEFT", -6, wy)
 			local x, di = 0, 0
@@ -427,6 +473,7 @@ function S.CreateDetailChart(parent)
 		else
 			self.lblMid:SetText("")
 		end
+		self:PlaceMidLabel(wy)
 
 		local col = C.gold
 		if self.pct and self.pct <= -0.02 then col = C.cheap

@@ -619,10 +619,20 @@ function FT:Refresh(keepScroll)
 	end
 	if not self.selected and not self.userCleared and out[1] then self.selected = out[1] end
 
-	local nm, nc = 0, 0
-	-- v1.0.7: merged market + craft rows count once (as market, since they show market data)
-	for _, e in ipairs(all) do if e.favKind == "market" then nm = nm + 1 else nc = nc + 1 end end
-	self.countLbl:SetText(string.format("%d favorite%s  |cff6e6354(%d market, %d crafts)|r", #all, #all == 1 and "" or "s", nm, nc))
+	-- v1.0.9: split into market-only, craft-only (incl. cooldowns) and merged "Market + Craft" favorites,
+	-- and list only the non-zero parts, so merged items never show up as "0 crafts".
+	local nMarket, nCraft, nBoth = 0, 0, 0
+	for _, e in ipairs(all) do
+		if e.favKind == "market" and e.craftSrc then nBoth = nBoth + 1
+		elseif e.favKind == "market" then nMarket = nMarket + 1
+		else nCraft = nCraft + 1 end
+	end
+	local parts = {}
+	if nMarket > 0 then parts[#parts + 1] = nMarket .. " market" end
+	if nCraft > 0 then parts[#parts + 1] = nCraft .. (nCraft == 1 and " craft" or " crafts") end
+	if nBoth > 0 then parts[#parts + 1] = nBoth .. " market & craft" end
+	local breakdown = #parts > 0 and ("  |cff6e6354(" .. table.concat(parts, ", ") .. ")|r") or ""
+	self.countLbl:SetText(string.format("%d favorite%s%s", #all, #all == 1 and "" or "s", breakdown))
 
 	if #out == 0 then
 		if NS.GetFavoriteCount() == 0 then
