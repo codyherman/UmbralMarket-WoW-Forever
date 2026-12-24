@@ -83,7 +83,10 @@ local function CooldownRemaining(r)
 		for _, id in ipairs(ids) do
 			if id and id > 0 then
 				local ok, cd = pcall(T.GetRecipeCooldown, id)
-				if ok and type(cd) == "number" then return max(0, cd) end
+				if ok and type(cd) == "number" then
+					if NS.RecordCooldown then NS.RecordCooldown(r, max(0, cd)) end
+					return max(0, cd)
+				end
 			end
 		end
 	end
@@ -136,7 +139,9 @@ end
 local function CDCellText(r)
 	local base = CDLabel(r.cdDays)
 	if not (r.isCD and r.cdDays and r.cdDays > 0) then return base, nil end
-	local rem = CooldownRemaining(r)
+	local live = CooldownRemaining(r)
+	local rem = live
+	if NS.GetCraftCooldownRemaining then rem = NS.GetCraftCooldownRemaining(r, live) end
 	if rem == nil then return base, nil end
 	if rem <= 0 then return base .. "   |cff8fd494Ready|r", 0 end
 	return base .. "   |cffcdbfa7" .. FormatLeft(rem) .. "|r", rem
@@ -710,7 +715,14 @@ function CT:BuildProfPills()
 	if self.gatherBar then
 		local lx = (self.gatherLbl and (self.gatherLbl:GetStringWidth() or 60) or 60) + 12
 		local searchW = (self.searchBox and self.searchBox:GetWidth()) or 180
-		local gAvail = (self.gatherBar:GetWidth() or barW) - lx - searchW - 10
+		-- v1.0.7: the Toons dropdown sits between the gathering pills and the search box
+		local toonW = 0
+		if not self.toonBtn and self.CreateToonButton then self:CreateToonButton() end
+		if self.toonBtn then
+			self:UpdateToonButton()
+			toonW = (self.toonBtn:GetWidth() or 110) + 9 + 10
+		end
+		local gAvail = (self.gatherBar:GetWidth() or barW) - lx - searchW - 10 - toonW
 		if #gather > 0 then
 			self.gatherLbl:Show()
 			Lay(gather, self.gatherBar, lx, gAvail, 22)
@@ -1034,7 +1046,9 @@ function CT:AcquireRow(i)
 		GameTooltip:AddDoubleLine("Profession:", d.prof or "", 0.8, 0.75, 0.65, 1, 1, 1)
 		GameTooltip:AddDoubleLine("Type:", CDLong(d.cdDays), 0.8, 0.75, 0.65, 1, 1, 1)
 		if d.isCD and d.cdDays and d.cdDays > 0 then
-			local rem = CooldownRemaining(d)
+			local live = CooldownRemaining(d)
+			local rem = live
+			if NS.GetCraftCooldownRemaining then rem = NS.GetCraftCooldownRemaining(d, live) end
 			if rem ~= nil then
 				if rem <= 0 then
 					GameTooltip:AddDoubleLine("Cooldown:", "Ready", 0.8, 0.75, 0.65, 0.56, 0.83, 0.58)
@@ -1042,12 +1056,32 @@ function CT:AcquireRow(i)
 					GameTooltip:AddDoubleLine("Cooldown:", FormatLeft(rem), 0.8, 0.75, 0.65, 1, 1, 1)
 				end
 			end
+			-- v1.0.7: per-character cooldown status when several selected characters know it
+			if NS.GetCraftCooldownStatus then
+				local st = NS.GetCraftCooldownStatus(d, live)
+				if #st > 1 then
+					for _, s in ipairs(st) do
+						local txt = "|cff6e6354--|r"
+						if s.rem ~= nil then txt = (s.rem <= 0) and "|cff8fd494Ready|r" or ("|cffcdbfa7" .. FormatLeft(s.rem) .. "|r") end
+						GameTooltip:AddDoubleLine("  " .. CT.ClassColored(s.displayName, s.class), txt, 1, 1, 1, 1, 1, 1)
+					end
+				end
+			end
 		end
 		local ks = NS.IsCraftKnown and NS.IsCraftKnown(d)
+		local multi = NS.GetKnownCharacters and #NS.GetKnownCharacters() > 1
 		if ks == true then
-			GameTooltip:AddDoubleLine("Known:", "Yes (learned by this character)", 0.8, 0.75, 0.65, 0.31, 0.82, 0.545)
+			GameTooltip:AddDoubleLine("Known:", multi and "Yes" or "Yes (learned by this character)", 0.8, 0.75, 0.65, 0.31, 0.82, 0.545)
+			if NS.GetCraftKnownBy then
+				local by = NS.GetCraftKnownBy(d, true)
+				if #by > 0 and (multi or not by[1].isCurrent) then
+					local names = {}
+					for _, c in ipairs(by) do names[#names + 1] = CT.ClassColored(c.displayName, c.class) end
+					GameTooltip:AddDoubleLine("Known by:", table.concat(names, "|cff978a73, |r"), 0.8, 0.75, 0.65, 1, 1, 1)
+				end
+			end
 		elseif ks == false then
-			GameTooltip:AddDoubleLine("Known:", "No (not learned by this character)", 0.8, 0.75, 0.65, 0.6, 0.55, 0.45)
+			GameTooltip:AddDoubleLine("Known:", multi and "No (not learned by the selected toons)" or "No (not learned by this character)", 0.8, 0.75, 0.65, 0.6, 0.55, 0.45)
 		else
 			GameTooltip:AddDoubleLine("Known:", "Unknown - open " .. ((d.prof and d.prof ~= "") and d.prof or "the profession") .. " once", 0.8, 0.75, 0.65, 0.6, 0.55, 0.45)
 		end
@@ -1218,7 +1252,8 @@ function CT:RenderVisibleRows()
 			elseif kstat == false then kmark = " |cff6e6354[?]|r" end
 			row:SetAlpha(kstat == false and 0.72 or 1)
 			local qtyTag = (r.craftQty or 1) > 1 and (" |cff978a73x" .. r.craftQty .. "|r") or ""
-			row.nameTxt:SetText(NS.QualityName(r.name, r.q) .. qtyTag .. kmark)
+			local altTag = (kstat == true and CT.AltOnlyTag) and CT:AltOnlyTag(r) or ""
+			row.nameTxt:SetText(NS.QualityName(r.name, r.q) .. qtyTag .. altTag .. kmark)
 			row.profTxt:SetText("|cffcdbfa7" .. ((r.prof and r.prof ~= "") and r.prof or "Other") .. "|r")
 			row.cdTxt:SetText(CDCellText(r))
 			row.matsTxt:SetText(NS.FormatMoney(r.matsCost, true))
@@ -1653,9 +1688,30 @@ function CT:UpdateSourcePanel()
 	end
 	local known = NS.IsCraftKnown and NS.IsCraftKnown(it)
 	if known == true then
-		self.srcStatus:SetText("|cff4fd18bAlready known|r")
+		local txt = "|cff4fd18bAlready known|r"
+		if NS.GetCraftKnownBy and NS.GetKnownCharacters then
+			local chars = NS.GetKnownCharacters()
+			local sel, curSel = 0, false
+			for _, c in ipairs(chars) do if c.selected then sel = sel + 1; if c.isCurrent then curSel = true end end end
+			if #chars > 1 and (sel > 1 or not curSel) then
+				local by = NS.GetCraftKnownBy(it, true)
+				if #by > 0 then
+					local names = {}
+					for _, c in ipairs(by) do names[#names + 1] = CT.ClassColored(c.displayName, c.class) end
+					txt = txt .. " |cff978a73(|r" .. table.concat(names, "|cff978a73, |r") .. "|cff978a73)|r"
+				end
+			end
+		end
+		self.srcStatus:SetText(txt)
 	elseif known == false then
-		self.srcStatus:SetText("|cffdd8f5aNot known|r |cff978a73on " .. PlayerName() .. "|r")
+		local who = PlayerName()
+		if NS.GetKnownCharacters then
+			local chars = NS.GetKnownCharacters()
+			local sel, curSel = 0, false
+			for _, c in ipairs(chars) do if c.selected then sel = sel + 1; if c.isCurrent then curSel = true end end end
+			if sel == 0 then who = "any selected toon" elseif #chars > 1 and (sel > 1 or not curSel) then who = "the selected toons" end
+		end
+		self.srcStatus:SetText("|cffdd8f5aNot known|r |cff978a73on " .. who .. "|r")
 	else
 		self.srcStatus:SetText("|cff978a73Open profession window to check|r")
 	end
@@ -1695,4 +1751,333 @@ function CT:UpdateSourcePanel()
 		self.srcItemBtn.itemID = nil
 		self.srcItemBtn:Hide()
 	end
+end
+
+-- ---------------------------------------------------------------------------
+-- v1.0.7: "Toons" dropdown on the Gathering row: choose which characters' known
+-- recipes count in Cooldowns & Crafts (this character, any alts, or all).
+-- ---------------------------------------------------------------------------
+local CLASS_FALLBACK = {
+	WARRIOR = "c79c6e", PALADIN = "f58cba", HUNTER = "abd473", ROGUE = "fff569", PRIEST = "ffffff",
+	DEATHKNIGHT = "c41f3b", SHAMAN = "0070de", MAGE = "69ccf0", WARLOCK = "9482c9", DRUID = "ff7d0a",
+	MONK = "00ff96", DEMONHUNTER = "a330c9", EVOKER = "33937f",
+}
+local function ClassColored(name, class)
+	name = tostring(name or "")
+	if not class then return "|cffcdbfa7" .. name .. "|r" end
+	local c = RAID_CLASS_COLORS and RAID_CLASS_COLORS[class]
+	if c and c.colorStr then return "|c" .. c.colorStr .. name .. "|r" end
+	if c and c.r then return string.format("|cff%02x%02x%02x", floor(c.r * 255 + 0.5), floor(c.g * 255 + 0.5), floor(c.b * 255 + 0.5)) .. name .. "|r" end
+	local hex = CLASS_FALLBACK[class]
+	if hex then return "|cff" .. hex .. name .. "|r" end
+	return "|cffcdbfa7" .. name .. "|r"
+end
+CT.ClassColored = ClassColored
+
+local TOON_ROW_H = 22
+local TOON_MAX_VISIBLE = 10
+local TOON_MENU_W = 270
+
+function CT:GetToonButtonLabel()
+	if not NS.GetKnownCharacters then return "Toons: -  v" end
+	local chars = NS.GetKnownCharacters()
+	local total, sel, only = #chars, 0, nil
+	local curName = ""
+	for _, c in ipairs(chars) do
+		if c.isCurrent then curName = c.displayName end
+		if c.selected then sel = sel + 1; only = c end
+	end
+	if total <= 1 then return "Toon: " .. curName .. "  v" end
+	if sel == 0 then return "Toons: None  v" end
+	if sel == total then return "Toons: All (" .. total .. ")  v" end
+	if sel == 1 then
+		if only.isCurrent then return "Toons: " .. only.displayName .. "  v" end
+		return "Toons: " .. only.displayName .. "  v"
+	end
+	return "Toons: " .. sel .. " of " .. total .. "  v"
+end
+
+function CT:UpdateToonButton()
+	local b = self.toonBtn
+	if not b then return end
+	b.text:SetText(self:GetToonButtonLabel())
+	local w = max(96, (b.text:GetStringWidth() or 70) + 22)
+	b:SetWidth(min(w, 190))
+	b:SetActive(self.toonMenu and self.toonMenu:IsShown() or false)
+end
+
+local function AfterToonChange()
+	local CT2 = CT
+	CT2.profSig = nil
+	CT2:Refresh(true)
+	CT2:UpdateToonButton()
+	if CT2.toonMenu and CT2.toonMenu:IsShown() then CT2:RefreshToonMenu() end
+end
+
+function CT:CloseToonMenu()
+	if self.toonMenu then self.toonMenu:Hide() end
+	if self.toonCatcher then self.toonCatcher:Hide() end
+	self:UpdateToonButton()
+end
+
+function CT:CreateToonMenu()
+	if self.toonMenu then return self.toonMenu end
+	-- full-screen click catcher closes the menu when clicking anywhere else
+	local catcher = CreateFrame("Button", nil, UIParent)
+	catcher:SetAllPoints(UIParent)
+	catcher:SetFrameStrata("DIALOG")
+	catcher:SetFrameLevel(100)
+	catcher:RegisterForClicks("AnyUp")
+	catcher:SetScript("OnClick", function() CT:CloseToonMenu() end)
+	catcher:Hide()
+	self.toonCatcher = catcher
+
+	local m = T.CreateFrame("Frame", "UmbralMarketToonsMenu", UIParent)
+	m:SetFrameStrata("FULLSCREEN_DIALOG")
+	m:SetFrameLevel(120)
+	m:SetWidth(TOON_MENU_W)
+	m:SetClampedToScreen(true)
+	m:EnableMouse(true)
+	if m.SetBackdrop then
+		m:SetBackdrop({
+			bgFile = "Interface\\Buttons\\WHITE8X8",
+			edgeFile = "Interface\\Buttons\\WHITE8X8",
+			edgeSize = 1,
+			insets = { left = 1, right = 1, top = 1, bottom = 1 },
+		})
+		m:SetBackdropColor(0.067, 0.052, 0.039, 0.98)
+		m:SetBackdropBorderColor(C.gold[1], C.gold[2], C.gold[3], 0.75)
+	end
+	m:Hide()
+	self.toonMenu = m
+	if UISpecialFrames then
+		-- Escape closes the menu first (before the main window)
+		tinsert(UISpecialFrames, 1, "UmbralMarketToonsMenu")
+	end
+
+	local title = m:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+	title:SetPoint("TOPLEFT", 10, -8)
+	title:SetText("|cffc9a36bShow known recipes for|r")
+	m.title = title
+
+	local allBtn = T.CreatePill(m, "All Toons", 20, function()
+		if NS.SelectAllCraftChars then NS.SelectAllCraftChars() end
+		AfterToonChange()
+	end)
+	allBtn:SetPoint("TOPLEFT", 10, -26)
+	local thisBtn = T.CreatePill(m, "This Toon", 20, function()
+		if NS.SelectCurrentCraftCharOnly then NS.SelectCurrentCraftCharOnly() end
+		AfterToonChange()
+	end)
+	thisBtn:SetPoint("LEFT", allBtn, "RIGHT", 6, 0)
+	m.allBtn, m.thisBtn = allBtn, thisBtn
+
+	local div = m:CreateTexture(nil, "ARTWORK")
+	div:SetHeight(1)
+	div:SetPoint("TOPLEFT", 8, -52)
+	div:SetPoint("TOPRIGHT", -8, -52)
+	div:SetColorTexture(C.gold[1], C.gold[2], C.gold[3], 0.35)
+
+	m.rows = {}
+	m.scroll = 0
+	if m.EnableMouseWheel then m:EnableMouseWheel(true) end
+	m:SetScript("OnMouseWheel", function(_, delta)
+		local n = #(m.chars or {})
+		local maxOff = max(0, n - TOON_MAX_VISIBLE)
+		m.scroll = max(0, min(maxOff, (m.scroll or 0) - (delta or 0)))
+		CT:RefreshToonMenu()
+	end)
+	m:SetScript("OnHide", function()
+		if CT.toonCatcher then CT.toonCatcher:Hide() end
+		CT:UpdateToonButton()
+	end)
+
+	local hint = m:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+	hint:SetPoint("BOTTOMLEFT", 10, 8)
+	hint:SetText("|cff978a73Log into your alts to add their recipes.|r")
+	hint:Hide()
+	m.hint = hint
+	local none = m:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+	none:SetPoint("BOTTOMLEFT", 10, 8)
+	none:SetText("|cffdd8f5aNo toons selected - Known shows nothing.|r")
+	none:Hide()
+	m.noneLbl = none
+	return m
+end
+
+function CT:AcquireToonRow(i)
+	local m = self.toonMenu
+	local row = m.rows[i]
+	if row then return row end
+	row = CreateFrame("Button", nil, m)
+	row:SetHeight(TOON_ROW_H)
+	row:SetPoint("TOPLEFT", 6, -(58 + (i - 1) * TOON_ROW_H))
+	row:SetPoint("TOPRIGHT", -6, -(58 + (i - 1) * TOON_ROW_H))
+	row.bg = row:CreateTexture(nil, "BACKGROUND")
+	row.bg:SetAllPoints()
+	row.bg:SetColorTexture(0, 0, 0, 0)
+
+	row.box = CreateFrame("Frame", nil, row)
+	row.box:SetSize(14, 14)
+	row.box:SetPoint("LEFT", 6, 0)
+	if row.box.SetBackdrop then
+		row.box:SetBackdrop({
+			bgFile = "Interface\\Buttons\\WHITE8X8",
+			edgeFile = "Interface\\Buttons\\WHITE8X8",
+			edgeSize = 1,
+			insets = { left = 1, right = 1, top = 1, bottom = 1 },
+		})
+	end
+	row.check = row.box:CreateTexture(nil, "OVERLAY")
+	row.check:SetPoint("TOPLEFT", 3, -3)
+	row.check:SetPoint("BOTTOMRIGHT", -3, 3)
+	row.check:SetColorTexture(C.gold[1], C.gold[2], C.gold[3], 1)
+
+	row.name = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+	row.name:SetPoint("LEFT", row.box, "RIGHT", 8, 0)
+	row.name:SetJustifyH("LEFT")
+	row.name:SetWordWrap(false)
+
+	row.info = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+	row.info:SetPoint("RIGHT", -6, 0)
+	row.info:SetJustifyH("RIGHT")
+	row.info:SetWordWrap(false)
+
+	row:SetScript("OnEnter", function(self)
+		self.bg:SetColorTexture(C.gold[1], C.gold[2], C.gold[3], 0.10)
+	end)
+	row:SetScript("OnLeave", function(self)
+		self.bg:SetColorTexture(0, 0, 0, 0)
+	end)
+	row:SetScript("OnClick", function(self)
+		if not self.charKey or not NS.ToggleCharSelectedForCrafts then return end
+		NS.ToggleCharSelectedForCrafts(self.charKey)
+		AfterToonChange()
+	end)
+	if row.EnableMouseWheel then row:EnableMouseWheel(true) end
+	row:SetScript("OnMouseWheel", function(_, delta)
+		local h = m:GetScript("OnMouseWheel")
+		if h then h(m, delta) end
+	end)
+	m.rows[i] = row
+	return row
+end
+
+function CT:RefreshToonMenu()
+	local m = self.toonMenu
+	if not m or not NS.GetKnownCharacters then return end
+	local chars = NS.GetKnownCharacters()
+	m.chars = chars
+	local n = #chars
+	local maxOff = max(0, n - TOON_MAX_VISIBLE)
+	m.scroll = max(0, min(maxOff, m.scroll or 0))
+	local vis = min(n, TOON_MAX_VISIBLE)
+	local sel = 0
+	for _, c in ipairs(chars) do if c.selected then sel = sel + 1 end end
+	for i = 1, vis do
+		local c = chars[i + m.scroll]
+		local row = self:AcquireToonRow(i)
+		row.charKey = c.key
+		if c.selected then
+			row.check:Show()
+			if row.box.SetBackdropColor then row.box:SetBackdropColor(0.16, 0.12, 0.07, 1) end
+			if row.box.SetBackdropBorderColor then row.box:SetBackdropBorderColor(C.gold[1], C.gold[2], C.gold[3], 0.9) end
+		else
+			row.check:Hide()
+			if row.box.SetBackdropColor then row.box:SetBackdropColor(0.04, 0.03, 0.025, 1) end
+			if row.box.SetBackdropBorderColor then row.box:SetBackdropBorderColor(C.bronze[1], C.bronze[2], C.bronze[3], 0.55) end
+		end
+		local nm = CT.ClassColored(c.displayName, c.class)
+		if c.isCurrent then nm = nm .. " |cff978a73(you)|r" end
+		row.name:SetText(nm)
+		local info = tostring(c.knownCount or 0)
+		if c.profsList and #c.profsList > 0 then
+			local pl = {}
+			for j = 1, min(2, #c.profsList) do pl[#pl + 1] = c.profsList[j] end
+			info = table.concat(pl, ", ") .. (#c.profsList > 2 and " +" .. (#c.profsList - 2) or "") .. "  |cffc9a36b" .. info .. "|r"
+		end
+		row.info:SetText("|cff978a73" .. info .. "|r")
+		row.name:ClearAllPoints()
+		row.name:SetPoint("LEFT", row.box, "RIGHT", 8, 0)
+		row.name:SetPoint("RIGHT", row.info, "LEFT", -6, 0)
+		row:Show()
+	end
+	for i = vis + 1, #m.rows do m.rows[i].charKey = nil; m.rows[i]:Hide() end
+	local mode = NS.GetCraftCharMode and NS.GetCraftCharMode() or "current"
+	m.allBtn:SetActive(mode == "all")
+	local curOnly = (mode == "current")
+	if mode == "custom" then
+		curOnly = sel == 1
+		for _, c in ipairs(chars) do if c.isCurrent and not c.selected then curOnly = false end end
+	end
+	m.thisBtn:SetActive(curOnly)
+	local footer = 0
+	if n <= 1 then
+		m.hint:Show(); m.noneLbl:Hide(); footer = 20
+	elseif sel == 0 then
+		m.hint:Hide(); m.noneLbl:Show(); footer = 20
+	else
+		m.hint:Hide(); m.noneLbl:Hide()
+	end
+	m:SetHeight(58 + vis * TOON_ROW_H + 6 + footer)
+end
+
+function CT:ToggleToonMenu()
+	local m = self:CreateToonMenu()
+	if m:IsShown() then
+		self:CloseToonMenu()
+		return
+	end
+	m.scroll = 0
+	m:ClearAllPoints()
+	m:SetPoint("TOPRIGHT", self.toonBtn, "BOTTOMRIGHT", 0, -3)
+	self:RefreshToonMenu()
+	self.toonCatcher:Show()
+	m:Show()
+	self:UpdateToonButton()
+end
+
+function CT:CreateToonButton()
+	if self.toonBtn or not self.gatherBar then return end
+	local b = T.CreatePill(self.gatherBar, "Toons", 22, function()
+		CT:ToggleToonMenu()
+	end)
+	b:SetPoint("RIGHT", self.searchBox, "LEFT", -9, 0)
+	b:SetScript("OnEnter", function(self)
+		if not self.active and self.SetBackdropBorderColor then
+			self:SetBackdropBorderColor(C.bronze[1], C.bronze[2], C.bronze[3], 0.65)
+		end
+		if not GameTooltip then return end
+		GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+		GameTooltip:SetText("Toons", 0.953, 0.788, 0.373)
+		GameTooltip:AddLine("Choose which of your characters' known recipes count in Known / Not Known.", 0.92, 0.89, 0.82, true)
+		GameTooltip:AddLine("Each alt is added the first time you log into it with UmbralMarket.", 0.6, 0.55, 0.45, true)
+		GameTooltip:Show()
+	end)
+	b:SetScript("OnLeave", function(self)
+		self:SetActive(self.active)
+		if GameTooltip then GameTooltip:Hide() end
+	end)
+	self.toonBtn = b
+	-- close the menu when leaving the tab or closing the window
+	if self.frame and self.frame.HookScript then
+		self.frame:HookScript("OnHide", function() CT:CloseToonMenu() end)
+	end
+	self:UpdateToonButton()
+end
+
+-- Subtle tag for recipes known only by selected alts: "[AltName]" or "[AltName +1]".
+function CT:AltOnlyTag(r)
+	if not NS.GetCraftKnownBy then return "" end
+	local by = NS.GetCraftKnownBy(r, true)
+	if #by == 0 then return "" end
+	local alts = {}
+	for _, c in ipairs(by) do
+		if c.isCurrent then return "" end
+		alts[#alts + 1] = c.displayName
+	end
+	if #alts == 0 then return "" end
+	local txt = alts[1]
+	if #alts > 1 then txt = txt .. " +" .. (#alts - 1) end
+	return " |cff978a73[" .. txt .. "]|r"
 end

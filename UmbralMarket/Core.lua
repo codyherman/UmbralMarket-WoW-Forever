@@ -1,7 +1,7 @@
 -- Core namespace, Umbral Market bronze-and-gold palette, formatters, SavedVariables, and slash commands.
 local ADDON_NAME, NS = ...
 NS.name = ADDON_NAME
-NS.version = "1.0.6"
+NS.version = "1.0.7"
 
 local floor, abs, max, min = math.floor, math.abs, math.max, math.min
 
@@ -1161,6 +1161,7 @@ end
 -- Runs every available scan. Returns true if anything changed.
 function NS.ScanAllKnown()
 	if not NS.db then return false end
+	if NS.UpdateCurrentCharMeta then pcall(NS.UpdateCurrentCharMeta) end
 	local a = NS.ScanKnownSpells()
 	local b = NS.ScanTradeSkillUI()
 	local c = NS.ScanTradeSkills()
@@ -1226,7 +1227,7 @@ end
 
 -- true = known, false = not known, nil = unknown (profession not scanned on this character yet).
 -- row: a Cooldowns & Crafts row (id = product itemID, recipeId = recipe spell id, name, prodName, prof).
-function NS.IsCraftKnown(row)
+function NS.IsCraftKnownCurrent(row)
 	if not row then return nil end
 	local prof = (row.prof and row.prof ~= "") and row.prof or "Other"
 	local st = KnownStore(false)
@@ -1251,6 +1252,525 @@ function NS.IsCraftKnown(row)
 	if st and st.noProf[prof] then return false end
 	if e and ProfHasData(e) then return false end
 	return nil
+end
+
+-- ---------------------------------------------------------------------------
+-- v1.0.7: alt characters in Cooldowns & Crafts.
+-- Every character that logs in saves its known recipes under its own key in
+-- UmbralMarketDB.knownCrafts[charKey], plus metadata (name, realm, class, lastSeen,
+-- ownedProfs snapshot, cooldowns = { [cooldownKey] = expiresAtUnix }).
+-- The player picks which characters' known recipes count with the "Toons" dropdown.
+-- Selection: NS.db.craftsAltMode = "current" (default: only this character),
+--   "all" (every saved character, including ones added later), or "custom"
+--   (NS.db.craftsSelectedChars[charKey] = true for each checked character).
+-- Characters that only CraftProfit knows about (CraftProfitDB.learned) are listed too,
+-- read-only, and evaluated from a transient store that is never saved.
+-- ---------------------------------------------------------------------------
+local function SplitCharKey(key)
+	key = tostring(key or "")
+	local name, realm = key:match("^(.-)%-(.*)$")
+	if not name then name, realm = key, "" end
+	return name, realm or ""
+end
+NS.SplitCharKey = SplitCharKey
+
+local function RealmNorm(r)
+	r = tostring(r or ""):lower():gsub("[%s%-']", "")
+	if r == "unknown" then return "" end
+	return r
+end
+
+local function CurrentRealmNorm()
+	local r = ""
+	if GetNormalizedRealmName then
+		local ok, v = pcall(GetNormalizedRealmName)
+		if ok and type(v) == "string" and v ~= "" then r = v end
+	end
+	if r == "" and GetRealmName then
+		local ok, v = pcall(GetRealmName)
+		if ok and type(v) == "string" then r = v end
+	end
+	return RealmNorm(r)
+end
+
+local function EnsureStoreTables(st)
+	if type(st.scannedProfs) ~= "table" then st.scannedProfs = {} end
+	if type(st.profs) ~= "table" then st.profs = {} end
+	if type(st.spells) ~= "table" then st.spells = {} end
+	if type(st.noProf) ~= "table" then st.noProf = {} end
+	if type(st.learnedSpells) ~= "table" then st.learnedSpells = {} end
+	if type(st.learnedRecipes) ~= "table" then st.learnedRecipes = {} end
+end
+
+-- Save this character's identity and owned professions (called on login and after scans).
+function NS.UpdateCurrentCharMeta()
+	local st = KnownStore(true)
+	if not st then return end
+	local first, surname
+	if UnitName then first, surname = UnitName("player") end
+	if type(first) == "string" and first ~= "" then
+		st.name = first
+		if type(surname) == "string" and surname ~= "" then st.fullName = first .. " " .. surname else st.fullName = first end
+	end
+	if GetRealmName then
+		local ok, r = pcall(GetRealmName)
+		if ok and type(r) == "string" then st.realm = r end
+	end
+	if UnitClass then
+		local ok, _, cls = pcall(UnitClass, "player")
+		if ok and type(cls) == "string" and cls ~= "" then st.class = cls end
+	end
+	st.lastSeen = (time and time()) or st.lastSeen
+	local profs = NS.GetPlayerProfessions()
+	if profs then
+		local snap = {}
+		for p, v in pairs(profs) do if v then snap[p] = true end end
+		st.ownedProfs = snap
+	end
+end
+
+local function CooldownKey(row)
+	if not row then return nil end
+	if row.recipeId and row.recipeId > 0 then return row.recipeId end
+	if row.spell and row.spell > 0 then return row.spell end
+	return row.id
+end
+
+-- Remember a cooldown remaining time read on this character so other characters can see it.
+function NS.RecordCooldown(row, rem)
+	if type(rem) ~= "number" or not NS.db then return end
+	local key = CooldownKey(row)
+	if not key then return end
+	local st = KnownStore(false) or KnownStore(true)
+	if not st then return end
+	if type(st.cooldowns) ~= "table" then st.cooldowns = {} end
+	if rem <= 0 then
+		st.cooldowns[key] = 0
+	else
+		st.cooldowns[key] = ((time and time()) or 0) + rem
+	end
+end
+
+-- CraftProfit learned list of one saved key -> set of numeric ids, or nil when empty.
+local function CPDecode(set)
+	local out, n = {}, 0
+	if type(set) == "table" then
+		for id, v in pairs(set) do
+			id = tonumber(id)
+			if id and v then out[id] = true; n = n + 1 end
+		end
+	elseif type(set) == "string" then
+		for tok in set:gmatch("[^,%s]+") do
+			local id = tonumber(tok, 36)
+			if id and id > 0 then out[id] = true; n = n + 1 end
+		end
+	end
+	if n == 0 then return nil end
+	return out
+end
+
+-- Transient store for a CraftProfit-only character (same shape as knownCrafts entries).
+local cpVirtual, cpVirtualFor = {}, nil
+local function CPVirtualStore(cpKey, learned)
+	local list = RecipeList()
+	if not list then return nil end
+	if cpVirtualFor ~= list then cpVirtual, cpVirtualFor = {}, list end
+	if cpVirtual[cpKey] then return cpVirtual[cpKey] end
+	local st = { scannedProfs = {}, profs = {}, spells = {}, noProf = {}, learnedSpells = {}, learnedRecipes = {}, cpOnly = true }
+	local bySpell, byCast = {}, {}
+	for _, rec in ipairs(list) do
+		if rec.id then bySpell[rec.id] = bySpell[rec.id] or rec end
+		if rec.spell then byCast[rec.spell] = byCast[rec.spell] or rec end
+	end
+	local idx = IdIndex()
+	for id in pairs(learned) do
+		local rec = byCast[id]
+		if not rec and not idx.spell[id] then rec = bySpell[id] end
+		if rec then
+			MarkRecipeLearned(st, rec)
+			if rec.spell then st.spells[rec.spell] = true end
+			local prof = (rec.prof and rec.prof ~= "") and rec.prof or "Other"
+			local e = st.profs[prof]
+			if type(e) ~= "table" then e = { ids = {}, names = {} }; st.profs[prof] = e end
+			if rec.prod then e.ids[rec.prod] = true end
+			AddName(e.names, rec.name)
+			st.scannedProfs[prof] = true
+		end
+	end
+	cpVirtual[cpKey] = st
+	return st
+end
+
+local function StoreHasData(st)
+	if type(st) ~= "table" then return false end
+	for _, k in ipairs({ "learnedSpells", "learnedRecipes", "spells", "scannedProfs", "noProf", "ownedProfs" }) do
+		if type(st[k]) == "table" then for _, v in pairs(st[k]) do if v then return true end end end
+	end
+	for _, e in pairs(type(st.profs) == "table" and st.profs or {}) do if ProfHasData(e) then return true end end
+	return false
+end
+
+-- All known characters: { [key] = { key, store, cpKey } }. Current character always included.
+local function CharIndex()
+	local db = NS.db
+	local cur = CharKey()
+	local out = {}
+	if type(db) ~= "table" then return out, cur end
+	if type(db.knownCrafts) ~= "table" then db.knownCrafts = {} end
+	local curSt = KnownStore(true)
+	out[cur] = { key = cur, store = curSt }
+	for key, st in pairs(db.knownCrafts) do
+		if type(key) == "string" and type(st) == "table" and not out[key] and StoreHasData(st) then
+			EnsureStoreTables(st)
+			out[key] = { key = key, store = st }
+		end
+	end
+	-- CraftProfit characters (read-only)
+	local cp = CraftProfitDB
+	if type(cp) == "table" and type(cp.learned) == "table" then
+		local curName = SplitCharKey(cur)
+		local curFull = (curSt and curSt.fullName) or curName
+		for cpKey, set in pairs(cp.learned) do
+			local learned = (type(cpKey) == "string") and CPDecode(set) or nil
+			if learned then
+				local nm, realm = SplitCharKey(cpKey)
+				local rn = RealmNorm(realm)
+				local match
+				for key, c in pairs(out) do
+					local kn, kr = SplitCharKey(key)
+					local krn = RealmNorm((c.store and c.store.realm) or kr)
+					local realmOK = (krn == rn) or (key == cur and (rn == "" or CurrentRealmNorm() == rn))
+					local full = c.store and c.store.fullName
+					if key == cur then full = curFull end
+					if realmOK and (nm == kn or (full and nm == full)) then match = c; break end
+				end
+				if match then
+					match.cpKey = match.cpKey or cpKey
+				else
+					local st = CPVirtualStore(cpKey, learned)
+					if st and StoreHasData(st) then
+						st.name = nm
+						st.realm = realm
+						out[cpKey] = { key = cpKey, store = st, cpKey = cpKey }
+					end
+				end
+			end
+		end
+	end
+	return out, cur
+end
+NS.GetCharIndex = CharIndex
+
+local function MultiRealm(index)
+	local seen, n = {}, 0
+	for key, c in pairs(index) do
+		local _, kr = SplitCharKey(key)
+		local rn = RealmNorm((c.store and c.store.realm) or kr)
+		if rn ~= "" and not seen[rn] then seen[rn] = true; n = n + 1 end
+	end
+	return n > 1
+end
+
+-- "Charm-" -> "Charm"; "Name - Realm" only when saved characters span several realms.
+function NS.FormatCharName(charKey, multiRealm)
+	local index = CharIndex()
+	if multiRealm == nil then multiRealm = MultiRealm(index) end
+	local c = index[charKey]
+	local name, realm = SplitCharKey(charKey)
+	if c and c.store and type(c.store.name) == "string" and c.store.name ~= "" then name = c.store.name end
+	if c and c.store and type(c.store.realm) == "string" and c.store.realm ~= "" then realm = c.store.realm end
+	name = name:gsub("%-+$", ""):gsub("^%s+", ""):gsub("%s+$", "")
+	if name == "" then name = tostring(charKey or "") end
+	if multiRealm and realm ~= "" and RealmNorm(realm) ~= "" then
+		return name .. " - " .. realm
+	end
+	return name
+end
+
+-- Professions a stored character owns: ownedProfs snapshot, else noProf flags. nil when unknown.
+local function StoreOwned(st)
+	if st and type(st.ownedProfs) == "table" then
+		local any = false
+		for _, v in pairs(st.ownedProfs) do if v then any = true; break end end
+		if any then return st.ownedProfs end
+	end
+	if st and type(st.noProf) == "table" then
+		local any = false
+		for _, v in pairs(st.noProf) do if v then any = true; break end end
+		if any then
+			local set = {}
+			for _, p in ipairs(CANON_PROFS) do if not st.noProf[p] then set[p] = true end end
+			return set
+		end
+	end
+	return nil
+end
+
+-- Same decision as the v1.0.6 single-character check, evaluated against any character's store.
+local function KnownInStore(row, st, owned)
+	if not row then return nil end
+	local prof = (row.prof and row.prof ~= "") and row.prof or "Other"
+	if owned and not owned[prof] then return false end
+	if st and row.spell and st.learnedSpells[row.spell] == true then return true end
+	if st and row.recipeId and st.learnedRecipes[row.recipeId] == true then return true end
+	if st and ((row.spell and st.learnedSpells[row.spell] == false) or (row.recipeId and st.learnedRecipes[row.recipeId] == false)) then
+		return false
+	end
+	local e
+	if st and st.scannedProfs[prof] then e = st.profs[prof] or { ids = {}, names = {} } end
+	if e then
+		local ids, names = e.ids or {}, e.names or {}
+		if row.id and ids[row.id] and ProductUnique(prof, row.id) then return true end
+		if row.name and names[row.name:lower()] then return true end
+		if row.prodName and names[row.prodName:lower()] then return true end
+		if row.name and names["~" .. (NormName(row.name) or "")] then return true end
+		if row.prodName and names["~" .. (NormName(row.prodName) or "")] then return true end
+	end
+	if st and st.noProf[prof] then return false end
+	if e and ProfHasData(e) then return false end
+	return nil
+end
+
+local function CharKnown(row, c, cur)
+	if not c then return nil end
+	if c.key == cur then return NS.IsCraftKnownCurrent(row) end
+	local st = c.store
+	if st and not st.cpOnly then EnsureStoreTables(st) end
+	return KnownInStore(row, st, StoreOwned(st))
+end
+
+function NS.IsCraftKnownForChar(row, charKey)
+	local index, cur = CharIndex()
+	return CharKnown(row, index[charKey or cur], cur)
+end
+
+-- Selection -----------------------------------------------------------------
+local function SelMode()
+	local db = NS.db or {}
+	local m = db.craftsAltMode
+	if m == "all" or m == "custom" then return m end
+	return "current"
+end
+NS.GetCraftCharMode = SelMode
+
+function NS.IsCharSelectedForCrafts(charKey)
+	local _, cur = CharIndex()
+	charKey = charKey or cur
+	local m = SelMode()
+	if m == "all" then return true end
+	if m == "custom" then
+		local t = NS.db and NS.db.craftsSelectedChars
+		return type(t) == "table" and t[charKey] == true
+	end
+	return charKey == cur
+end
+
+local function MaterializeSelection()
+	local db = NS.db
+	if not db then return {} end
+	if SelMode() ~= "custom" or type(db.craftsSelectedChars) ~= "table" then
+		local t = {}
+		local index = CharIndex()
+		for key in pairs(index) do if NS.IsCharSelectedForCrafts(key) then t[key] = true end end
+		db.craftsSelectedChars = t
+	end
+	db.craftsAltMode = "custom"
+	return db.craftsSelectedChars
+end
+
+function NS.SetCharSelectedForCrafts(charKey, enabled)
+	if not charKey or not NS.db then return end
+	local t = MaterializeSelection()
+	t[charKey] = enabled and true or nil
+end
+
+function NS.ToggleCharSelectedForCrafts(charKey)
+	NS.SetCharSelectedForCrafts(charKey, not NS.IsCharSelectedForCrafts(charKey))
+end
+
+function NS.SelectAllCraftChars()
+	if NS.db then NS.db.craftsAltMode = "all" end
+end
+
+function NS.SelectCurrentCraftCharOnly()
+	if NS.db then NS.db.craftsAltMode = "current" end
+end
+
+local function SelectedChars()
+	local index, cur = CharIndex()
+	local list = {}
+	for key, c in pairs(index) do
+		if NS.IsCharSelectedForCrafts(key) then list[#list + 1] = c end
+	end
+	table.sort(list, function(a, b)
+		if (a.key == cur) ~= (b.key == cur) then return a.key == cur end
+		return tostring(a.key) < tostring(b.key)
+	end)
+	return list, index, cur
+end
+
+-- Known by ANY selected character; false when none know it and at least one selected
+-- character can tell; nil otherwise.
+function NS.IsCraftKnown(row)
+	if not row then return nil end
+	local list, _, cur = SelectedChars()
+	local anyInfo = false
+	for _, c in ipairs(list) do
+		local k = CharKnown(row, c, cur)
+		if k == true then return true end
+		if k == false then anyInfo = true end
+	end
+	if anyInfo then return false end
+	return nil
+end
+
+-- Characters that know "row" ({ key, displayName, class, isCurrent }); selectedOnly limits to checked ones.
+function NS.GetCraftKnownBy(row, selectedOnly)
+	local out = {}
+	if not row then return out end
+	local index, cur = CharIndex()
+	local multi = MultiRealm(index)
+	local list = {}
+	for key, c in pairs(index) do
+		if (not selectedOnly) or NS.IsCharSelectedForCrafts(key) then list[#list + 1] = c end
+	end
+	table.sort(list, function(a, b)
+		if (a.key == cur) ~= (b.key == cur) then return a.key == cur end
+		return NS.FormatCharName(a.key, multi):lower() < NS.FormatCharName(b.key, multi):lower()
+	end)
+	for _, c in ipairs(list) do
+		if CharKnown(row, c, cur) == true then
+			out[#out + 1] = { key = c.key, displayName = NS.FormatCharName(c.key, multi),
+				class = c.store and c.store.class, isCurrent = c.key == cur }
+		end
+	end
+	return out
+end
+
+-- Saved cooldown of one character: seconds remaining, 0 when ready, nil when never recorded.
+function NS.GetSavedCooldownRemaining(row, charKey)
+	local index, cur = CharIndex()
+	local c = index[charKey or cur]
+	local st = c and c.store
+	local key = CooldownKey(row)
+	if not st or not key or type(st.cooldowns) ~= "table" then return nil end
+	local exp = st.cooldowns[key]
+	if exp == nil and row.spell then exp = st.cooldowns[row.spell] end
+	if type(exp) ~= "number" then return nil end
+	if exp <= 0 then return 0 end
+	return max(0, exp - ((time and time()) or 0))
+end
+
+-- Per-character cooldown status for the selected characters that know "row":
+-- { { key, displayName, class, isCurrent, rem } } (rem nil = unknown).
+-- liveRem: the live remaining time of the current character (nil when the API cannot tell).
+function NS.GetCraftCooldownStatus(row, liveRem)
+	local out = {}
+	if not row then return out end
+	local index, cur = CharIndex()
+	local multi = MultiRealm(index)
+	for _, c in ipairs((SelectedChars())) do
+		if CharKnown(row, c, cur) == true then
+			local rem
+			if c.key == cur and liveRem ~= nil then rem = liveRem else rem = NS.GetSavedCooldownRemaining(row, c.key) end
+			out[#out + 1] = { key = c.key, displayName = NS.FormatCharName(c.key, multi),
+				class = c.store and c.store.class, isCurrent = c.key == cur, rem = rem }
+		end
+	end
+	return out
+end
+
+-- Remaining cooldown to show for "row" across the selected characters.
+function NS.GetCraftCooldownRemaining(row, liveRem)
+	if not row then return nil end
+	local _, cur = CharIndex()
+	if NS.IsCharSelectedForCrafts(cur) and liveRem ~= nil and NS.IsCraftKnownCurrent(row) == true then
+		return liveRem
+	end
+	local best
+	for _, s in ipairs(NS.GetCraftCooldownStatus(row, liveRem)) do
+		if s.rem ~= nil then
+			if s.isCurrent then return s.rem end
+			if best == nil or s.rem < best then best = s.rem end
+		end
+	end
+	if best == nil and liveRem ~= nil and #NS.GetCraftKnownBy(row, true) == 0 and NS.IsCharSelectedForCrafts(cur) then
+		-- nobody selected knows it: keep the v1.0.6 behaviour of showing the live timer
+		best = liveRem
+	end
+	return best
+end
+
+local function AllCraftRows()
+	local CT = NS.CraftsTab
+	if CT and CT.GetAllRows and NS.Engine and NS.Engine.ready then
+		local ok, rows = pcall(CT.GetAllRows, CT)
+		if ok and type(rows) == "table" then return rows end
+	end
+	return {}
+end
+
+-- Sorted list of characters: current first, then alts alphabetically.
+function NS.GetKnownCharacters()
+	local index, cur = CharIndex()
+	local multi = MultiRealm(index)
+	local rows = AllCraftRows()
+	local out = {}
+	for key, c in pairs(index) do
+		local st = c.store or {}
+		local owned
+		if key == cur then owned = OwnedProfessions and OwnedProfessions(st) else owned = StoreOwned(st) end
+		local profsList = {}
+		if owned then
+			for _, p in ipairs(CANON_PROFS) do if owned[p] then profsList[#profsList + 1] = p end end
+		else
+			for _, p in ipairs(CANON_PROFS) do if ProfHasData(st.profs and st.profs[p]) then profsList[#profsList + 1] = p end end
+		end
+		local known = 0
+		for _, r in ipairs(rows) do if CharKnown(r, c, cur) == true then known = known + 1 end end
+		out[#out + 1] = {
+			key = key,
+			name = st.name or (SplitCharKey(key)),
+			displayName = NS.FormatCharName(key, multi),
+			class = st.class,
+			isCurrent = key == cur,
+			profsList = profsList,
+			knownCount = known,
+			cpOnly = st.cpOnly and true or false,
+			selected = NS.IsCharSelectedForCrafts(key),
+		}
+	end
+	table.sort(out, function(a, b)
+		if a.isCurrent ~= b.isCurrent then return a.isCurrent end
+		local an, bn = a.displayName:lower(), b.displayName:lower()
+		if an ~= bn then return an < bn end
+		return a.key < b.key
+	end)
+	return out
+end
+
+-- True when any selected character has scanned known-recipe data.
+function NS.AnySelectedCharHasKnownData()
+	for _, c in ipairs((SelectedChars())) do
+		local st = c.store
+		if st then
+			for _, k in ipairs({ "scannedProfs", "noProf", "ownedProfs" }) do
+				if type(st[k]) == "table" then for _, v in pairs(st[k]) do if v then return true end end end
+			end
+		end
+	end
+	return false
+end
+
+-- True when any selected character has at least one known recipe of this profession.
+function NS.SelectedCharsHaveKnownInProf(prof)
+	if not prof then return false end
+	local rows = AllCraftRows()
+	for _, r in ipairs(rows) do
+		local rp = (r.prof and r.prof ~= "") and r.prof or "Other"
+		if rp == prof and NS.IsCraftKnown(r) == true then return true end
+	end
+	return false
 end
 
 local function AfterKnownScan(changed)

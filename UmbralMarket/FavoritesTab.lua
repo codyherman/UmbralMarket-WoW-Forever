@@ -35,6 +35,12 @@ local RANGE_BUTTONS = {
 	{ id = "1y",  label = "1y" },
 }
 
+-- money text without FormatMoney's own color codes, so the detail line can tint profit green/red
+local function PlainFavMoney(copper)
+	local t = NS.FormatMoney(copper, true) or ""
+	return (tostring(t):gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", ""))
+end
+
 local function EntryKey(e)
 	if not e then return nil end
 	if e.favKind == "market" then return "m:" .. tostring(e.id) end
@@ -48,6 +54,11 @@ local function SameEntry(a, b)
 end
 
 local function KindLabel(e)
+	if e.favKind == "market" and e.craftSrc then
+		local c = e.craftSrc
+		local kind = (c.isCD and c.cdDays and c.cdDays > 0) and "Cooldown" or "Craft"
+		return "|cffcdbfa7Market|r |cff6e6354+|r |cffc9a36b" .. kind .. "|r |cff978a73" .. ((c.prof and c.prof ~= "") and c.prof or "") .. "|r"
+	end
 	if e.favKind == "cooldown" then
 		return "|cfff3c95fCooldown|r |cff978a73" .. ((e.prof and e.prof ~= "") and e.prof or "") .. "|r"
 	elseif e.favKind == "craft" then
@@ -71,28 +82,41 @@ local function ItemLink(it)
 end
 
 -- All starred entries: market items first-class rows, plus starred recipes (cooldowns and crafts).
+-- v1.0.7: favorites are keyed by item id, so an item starred in both the Market Grid and Cooldowns &
+-- Crafts (e.g. Major Mana Potion) is ONE favorite. It shows once, as its Market row (price, trend,
+-- stock, sold/day) with the recipe kept in e.craftSrc for the type label, tooltip and detail pane.
+-- Several recipes that make the same item also collapse into one row.
 function FT:CollectEntries()
 	local E = NS.Engine
 	local out = {}
+	local byId = {}
 	for i = 1, #(E.allItems or {}) do
 		local it = E.allItems[i]
-		if NS.IsFavorite(it.id) then
+		if NS.IsFavorite(it.id) and not byId[it.id] then
 			local e = {}
 			for k, v in pairs(it) do e[k] = v end
 			e.favKind = "market"
 			e.favSrc = it
 			out[#out + 1] = e
+			byId[it.id] = e
 		end
 	end
 	local CT = NS.CraftsTab
 	local recipes = (CT and CT.GetAllRows) and CT:GetAllRows() or {}
 	for _, r in ipairs(recipes) do
 		if NS.IsFavorite(r.id) then
-			local e = {}
-			for k, v in pairs(r) do e[k] = v end
-			e.favKind = r.isCD and "cooldown" or "craft"
-			e.favSrc = r
-			out[#out + 1] = e
+			local prev = byId[r.id]
+			if prev then
+				if not prev.craftSrc then prev.craftSrc = r end
+			else
+				local e = {}
+				for k, v in pairs(r) do e[k] = v end
+				e.favKind = r.isCD and "cooldown" or "craft"
+				e.favSrc = r
+				e.craftSrc = r
+				out[#out + 1] = e
+				byId[r.id] = e
+			end
 		end
 	end
 	return out
@@ -499,6 +523,16 @@ function FT:EnsureRowPool(count)
 				else
 					GameTooltip:AddDoubleLine("Gold / Day:", NS.FormatMoney(d.gpd, true), 0.8, 0.75, 0.65, 1, 1, 1)
 				end
+				if d.favKind == "market" and d.craftSrc then
+					local c = d.craftSrc
+					GameTooltip:AddLine(" ")
+					GameTooltip:AddDoubleLine("Crafted by:", (c.prof and c.prof ~= "") and c.prof or "Craft", 0.8, 0.75, 0.65, 1, 1, 1)
+					if c.name and c.prodName and c.name ~= c.prodName then
+						GameTooltip:AddDoubleLine("Recipe:", c.name, 0.8, 0.75, 0.65, 1, 1, 1)
+					end
+					GameTooltip:AddDoubleLine("Mats (AH):", NS.FormatMoney(c.matsCost), 0.8, 0.75, 0.65, 1, 1, 1)
+					GameTooltip:AddDoubleLine("Craft Profit (95%):", NS.FormatMoney(c.profit), 0.95, 0.79, 0.37, 1, 1, 1)
+				end
 				GameTooltip:AddLine("|cff978a73Click to see details below. Shift-click to link.|r")
 				GameTooltip:Show()
 			end
@@ -586,8 +620,9 @@ function FT:Refresh(keepScroll)
 	if not self.selected and not self.userCleared and out[1] then self.selected = out[1] end
 
 	local nm, nc = 0, 0
+	-- v1.0.7: merged market + craft rows count once (as market, since they show market data)
 	for _, e in ipairs(all) do if e.favKind == "market" then nm = nm + 1 else nc = nc + 1 end end
-	self.countLbl:SetText(string.format("%d favorites  |cff6e6354(%d market, %d crafts)|r", #all, nm, nc))
+	self.countLbl:SetText(string.format("%d favorite%s  |cff6e6354(%d market, %d crafts)|r", #all, #all == 1 and "" or "s", nm, nc))
 
 	if #out == 0 then
 		if NS.GetFavoriteCount() == 0 then
@@ -751,7 +786,15 @@ function FT:UpdateDetail()
 			floor((it.sr or 0) * 100 + 0.5)))
 	else
 		local statusStr = it.isSellingOut and string.format("  |cfff07a62SELLING OUT (~%.1fh left)|r", it.hoursLeft or 0) or ""
-		self.detSub:SetText((it.catLabel or "") .. "  |  ID " .. tostring(it.id) .. statusStr)
+		local craftStr = ""
+		if it.craftSrc then
+			local c = it.craftSrc
+			local p = c.profit or 0
+			craftStr = "  |  |cffc9a36b" .. ((c.prof and c.prof ~= "") and c.prof or "Craft") .. "|r"
+				.. " |cff978a73mats|r " .. NS.FormatMoney(c.matsCost, true)
+				.. " |cff978a73profit|r " .. ((p >= 0 and "|cff4fd18b" or "|cfff07a62") .. PlainFavMoney(p) .. "|r")
+		end
+		self.detSub:SetText((it.catLabel or "") .. "  |  ID " .. tostring(it.id) .. statusStr .. craftStr)
 		K[1].label:SetText("PRICE NOW")
 		local pctTxt = it.pct and ("  " .. NS.FormatPct(it.pct, true)) or ""
 		K[1].value:SetText(NS.FormatMoney(it.mkt) .. pctTxt)

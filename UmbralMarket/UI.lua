@@ -140,7 +140,19 @@ function UI:Create()
 
 	local credit = footer:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
 	credit:SetPoint("LEFT", 0, 0)
-	credit:SetText("|cffc9a36bData by Umbral Market (umbralmarket.com/forever)|r")
+	-- v1.0.7: addon version in front of the credit (TOC version first, NS.version as fallback)
+	local ver
+	if C_AddOns and type(C_AddOns.GetAddOnMetadata) == "function" then
+		local ok, v = pcall(C_AddOns.GetAddOnMetadata, NS.name or "UmbralMarket", "Version")
+		if ok and type(v) == "string" and v ~= "" then ver = v end
+	end
+	if not ver and type(GetAddOnMetadata) == "function" then
+		local ok, v = pcall(GetAddOnMetadata, NS.name or "UmbralMarket", "Version")
+		if ok and type(v) == "string" and v ~= "" then ver = v end
+	end
+	ver = ver or NS.version or ""
+	credit:SetText("|cfff3c95fv" .. ver .. "|r  |cff6e6354||r  |cffc9a36bData by Umbral Market (umbralmarket.com/forever)|r")
+	UI.creditText = credit
 
 	local hint = footer:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
 	hint:SetPoint("RIGHT", 0, 0)
