@@ -159,7 +159,7 @@ function FT:Create(parent)
 	local hint = bar:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
 	hint:SetPoint("LEFT", title, "RIGHT", 12, 0)
 	hint:SetTextColor(unpack(C.textMuted))
-	hint:SetText("Everything you starred in the Market Grid and Cooldowns & Crafts. Click a star to remove it.")
+	hint:SetText("Everything you starred in the Auction House and Cooldowns & Crafts. Click a star to remove it.")
 	self.hint = hint
 
 	local line = bar:CreateTexture(nil, "ARTWORK")
@@ -342,12 +342,15 @@ function FT:Create(parent)
 	end
 
 	local listArea = CreateFrame("Frame", nil, gridBox)
-	listArea:SetPoint("TOPLEFT", hdr, "BOTTOMLEFT", 0, 0)
-	listArea:SetPoint("BOTTOMRIGHT", gridBox, "BOTTOMRIGHT", -18, 1)
+	-- v1.1.0: inner padding so rows/stars never sit tight against the list box border
+	listArea:SetPoint("TOPLEFT", hdr, "BOTTOMLEFT", 3, -2)
+	listArea:SetPoint("BOTTOMRIGHT", gridBox, "BOTTOMRIGHT", -18, 6)
 	listArea:EnableMouseWheel(true)
 	listArea:EnableMouse(true)
 	listArea:SetScript("OnMouseUp", function() FT:ClearSelection() end)
 	self.listArea = listArea
+	if listArea.SetClipsChildren then listArea:SetClipsChildren(true) end -- keep rows from drawing past the list edge
+	if gridBox.SetClipsChildren then gridBox:SetClipsChildren(true) end -- keep rows from drawing past the list edge
 
 	local slider = CreateFrame("Slider", "UmbralMarketFavoritesSlider", gridBox, "UIPanelScrollBarTemplate")
 	slider:SetPoint("TOPRIGHT", -2, -44)
@@ -389,6 +392,7 @@ function FT:Create(parent)
 	end)
 
 	f:Hide()
+	self:BuildShoppingUI()
 	return f
 end
 
@@ -570,6 +574,16 @@ function FT:Refresh(keepScroll)
 	if not self.frame then return end
 	local E = NS.Engine
 	if not E.ready then return end
+	if self.subBar then
+		self:EnsureRowListButtons()
+		if self.subView == nil then self:SetSubView((NS.db and NS.db.favSubView) or "starred"); return end
+		if self.subView == "lists" then
+			self.totalStarred = #self:CollectEntries()
+			self:UpdateSubTabs()
+			self:RefreshShoppingLists()
+			return
+		end
+	end
 	local prevOff = self.scrollOffset or 0
 
 	local all = self:CollectEntries()
@@ -636,7 +650,7 @@ function FT:Refresh(keepScroll)
 
 	if #out == 0 then
 		if NS.GetFavoriteCount() == 0 then
-			self.emptyLbl:SetText("No favorites yet - click the star on any Market Grid item or recipe to pin it here.")
+			self.emptyLbl:SetText("No favorites yet - click the star on any Auction House item or recipe to pin it here.")
 		elseif #all == 0 then
 			self.emptyLbl:SetText("Your starred items are not in the current market data.")
 		else
@@ -660,6 +674,7 @@ function FT:Refresh(keepScroll)
 	end
 	self:RenderVisibleRows()
 	self:UpdateDetail()
+	self:UpdateSubTabs()
 end
 
 function FT:UpdateScrollRange()
@@ -836,4 +851,724 @@ function FT:UpdateDetail()
 	self.detChart:SetEmptyText("No price history for this item")
 	self.detChart:SetData(points, it.weekMed, it.pct, info)
 	self:UpdateDetailStar()
+end
+
+
+-- ---------------------------------------------------------------------------
+-- v1.1.0: Custom Shopping Lists inside the Favorites tab
+-- Sub-tab pills: Starred Items (N) | Shopping Lists (N)
+-- ---------------------------------------------------------------------------
+local SL_LEFT_W = 210
+local SL_ROW_H = 30
+local SL_LIST_ROW_H = 38
+local MUTED = "|cff978a73"
+local GOLD = "|cfff3c95f"
+local WHITE = "|cffeae2d3"
+local EMERALD = "|cff4fd18b"
+local CORAL = "|cfff06458"
+
+local function CQ() return NS.CraftQueue end
+
+local function Print(msg)
+	if NS.Print then NS.Print(msg) end
+end
+
+local function GoldBtn(parent, label, w, h, onClick)
+	local b = T.CreatePill(parent, label, h or 22, onClick)
+	b:SetWidth(w or b:GetWidth())
+	return b
+end
+
+local function MakeEdit(parent, w, h, placeholder)
+	local box = T.CreateSearchBox(parent, w, h, nil)
+	if box.placeholder then box.placeholder:SetText(placeholder or "") end
+	-- search boxes carry a clear "x"; keep it for item search only
+	return box
+end
+
+-- ---------- popup menu used by "+ List" on starred rows ----------
+function FT:ShowListPicker(anchor, itemID, itemName)
+	local m = self.listPicker
+	if not m then
+		m = T.CreateFrame("Frame", "UmbralMarketListPicker", UIParent)
+		m:SetWidth(180)
+		m:SetFrameStrata("FULLSCREEN_DIALOG")
+		T.SkinPanel(m, true)
+		m:EnableMouse(true)
+		m.rows = {}
+		m:Hide()
+		self.listPicker = m
+	end
+	if m:IsShown() and m.itemID == itemID then m:Hide(); return end
+	m.itemID = itemID
+	local lists = CQ():GetShoppingLists()
+	local n = #lists + 1
+	for i = 1, n do
+		local row = m.rows[i]
+		if not row then
+			row = CreateFrame("Button", nil, m)
+			row:SetSize(172, 20)
+			row:SetPoint("TOPLEFT", m, "TOPLEFT", 4, -4 - (i - 1) * 20)
+			local fs = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+			fs:SetPoint("LEFT", 6, 0)
+			fs:SetPoint("RIGHT", -6, 0)
+			fs:SetJustifyH("LEFT")
+			fs:SetWordWrap(false)
+			row.text = fs
+			local hl = row:CreateTexture(nil, "HIGHLIGHT")
+			hl:SetAllPoints()
+			hl:SetColorTexture(0.95, 0.79, 0.37, 0.14)
+			row:SetScript("OnClick", function(self)
+				local l
+				if self.isNew then
+					l = CQ():CreateShoppingList(nil)
+					l = CQ():AddToShoppingList(l.id, m.itemID, 1)
+				else
+					l = CQ():AddToShoppingList(self.listId, m.itemID, 1)
+				end
+				if l then Print(string.format('Added %s to "%s".', m.itemName or "item", l.name)) end
+				m:Hide()
+				FT:RefreshShoppingLists()
+				FT:UpdateSubTabs()
+			end)
+			m.rows[i] = row
+		end
+		local l = lists[i]
+		if l then
+			row.isNew = false
+			row.listId = l.id
+			row.text:SetText(WHITE .. l.name .. "|r")
+		else
+			row.isNew = true
+			row.listId = nil
+			row.text:SetText(GOLD .. "+ New Shopping List|r")
+		end
+		row:Show()
+	end
+	for i = n + 1, #m.rows do m.rows[i]:Hide() end
+	m.itemName = itemName
+	m:SetHeight(8 + n * 20)
+	m:ClearAllPoints()
+	m:SetPoint("TOPRIGHT", anchor, "BOTTOMRIGHT", 0, -2)
+	m:Show()
+end
+
+function FT:SendStarredToAH()
+	local items = {}
+	local n = 0
+	for _, e in ipairs(self:CollectEntries()) do
+		if e.id and not items[e.id] then items[e.id] = 1; n = n + 1 end
+	end
+	if n == 0 then Print("No starred items to send."); return 0 end
+	CQ():AddDirectItems(items)
+	Print(string.format("Sent %d starred item%s to the AH Shopping List.", n, n == 1 and "" or "s"))
+	return n
+end
+
+-- ---------- sub-tab bar ----------
+function FT:UpdateSubTabs()
+	if not self.subBar then return end
+	local ns = self.totalStarred or #self:CollectEntries()
+	local nl = CQ() and CQ():GetShoppingListCount() or 0
+	self.pillStarred.text:SetText("Starred Items (" .. ns .. ")")
+	self.pillLists.text:SetText("Shopping Lists (" .. nl .. ")")
+	self.pillStarred:SetWidth(math.max(52, (self.pillStarred.text:GetStringWidth() or 40) + 20))
+	self.pillLists:SetWidth(math.max(52, (self.pillLists.text:GetStringWidth() or 40) + 20))
+	self.pillLists:ClearAllPoints()
+	self.pillLists:SetPoint("LEFT", self.pillStarred, "RIGHT", 6, 0)
+	local lists = self.subView == "lists"
+	self.pillStarred:SetActive(not lists)
+	self.pillLists:SetActive(lists)
+end
+
+function FT:SetSubView(view)
+	self.subView = (view == "lists") and "lists" or "starred"
+	if NS.db then NS.db.favSubView = self.subView end
+	if self.listPicker then self.listPicker:Hide() end
+	local lists = self.subView == "lists"
+	self.bar:SetShown(not lists)
+	self.gridBox:SetShown(not lists)
+	self.detail:SetShown(not lists)
+	if self.shopView then self.shopView:SetShown(lists) end
+	if lists then self:RefreshShoppingLists() else self:Refresh(true) end
+	self:UpdateSubTabs()
+end
+
+function FT:BuildShoppingUI()
+	local f = self.frame
+	if self.subBar or not CQ() then return end
+
+	-- sub-tab pill bar at the very top; existing Favorites content moves down 30px
+	local sub = CreateFrame("Frame", nil, f)
+	sub:SetPoint("TOPLEFT", 0, 0)
+	sub:SetPoint("TOPRIGHT", 0, 0)
+	sub:SetHeight(24)
+	self.subBar = sub
+	self.pillStarred = T.CreatePill(sub, "Starred Items (0)", 22, function() FT:SetSubView("starred") end)
+	self.pillStarred:SetPoint("LEFT", 0, 0)
+	self.pillLists = T.CreatePill(sub, "Shopping Lists (0)", 22, function() FT:SetSubView("lists") end)
+	self.pillLists:SetPoint("LEFT", self.pillStarred, "RIGHT", 6, 0)
+
+	self.bar:ClearAllPoints()
+	self.bar:SetPoint("TOPLEFT", 0, -30)
+	self.bar:SetPoint("TOPRIGHT", 0, -30)
+
+	-- Starred view extras: Send All to AH
+	local sendAll = GoldBtn(self.bar, "Send All to AH", 104, 22, function() FT:SendStarredToAH() end)
+	sendAll:SetPoint("RIGHT", self.countLbl, "LEFT", -12, 0)
+	sendAll:SetScript("OnEnter", function(self)
+		if GameTooltip then
+			GameTooltip:SetOwner(self, "ANCHOR_TOP")
+			GameTooltip:SetText("Send All to AH", 0.95, 0.79, 0.37)
+			GameTooltip:AddLine("Adds every starred item (qty 1) to the AH Shopping List.", 0.8, 0.75, 0.65, true)
+			GameTooltip:Show()
+		end
+	end)
+	sendAll:SetScript("OnLeave", function() if GameTooltip then GameTooltip:Hide() end end)
+	self.sendAllBtn = sendAll
+
+	-- "+ List" quick action on each starred row (pool grows in EnsureRowPool)
+	self.shopView = self:CreateShoppingView(f)
+	self.subView = (NS.db and NS.db.favSubView == "lists") and "lists" or "starred"
+end
+
+function FT:EnsureRowListButtons()
+	for _, row in ipairs(self.rows or {}) do
+		if not row.listBtn then
+			local b = CreateFrame("Button", nil, row)
+			b:SetSize(42, 18)
+			b:SetPoint("RIGHT", row.cells.item, "RIGHT", -4, 0)
+			b:SetFrameLevel(row:GetFrameLevel() + 4)
+			local fs = b:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+			fs:SetPoint("CENTER")
+			fs:SetText(GOLD .. "+ List|r")
+			b.text = fs
+			b:SetScript("OnClick", function(self)
+				local d = row.data
+				if d and d.id then FT:ShowListPicker(self, d.id, d.name) end
+			end)
+			b:SetScript("OnEnter", function(self)
+				fs:SetText(WHITE .. "+ List|r")
+				if GameTooltip then
+					GameTooltip:SetOwner(self, "ANCHOR_TOP")
+					GameTooltip:SetText("Add to Shopping List", 0.95, 0.79, 0.37)
+					GameTooltip:Show()
+				end
+			end)
+			b:SetScript("OnLeave", function() fs:SetText(GOLD .. "+ List|r"); if GameTooltip then GameTooltip:Hide() end end)
+			if self.wheelHandler then b:EnableMouseWheel(true); b:SetScript("OnMouseWheel", self.wheelHandler) end
+			row.listBtn = b
+			row.nameTxt:SetPoint("RIGHT", -48, 0)
+			row.subTxt:SetPoint("RIGHT", -48, 0)
+		end
+	end
+end
+
+-- ---------- Shopping Lists view ----------
+function FT:CreateShoppingView(parent)
+	local v = CreateFrame("Frame", nil, parent)
+	v:SetPoint("TOPLEFT", 0, -30)
+	v:SetPoint("BOTTOMRIGHT", 0, 0)
+	v:Hide()
+
+	-- Left column: saved lists
+	local left = T.CreateFrame("Frame", nil, v)
+	left:SetPoint("TOPLEFT", 0, 0)
+	left:SetPoint("BOTTOMLEFT", 0, 0)
+	left:SetWidth(SL_LEFT_W)
+	T.SkinPanel(left, false)
+	v.left = left
+
+	local nameBox = MakeEdit(left, SL_LEFT_W - 16 - 78, 22, "New list name...")
+	nameBox:SetPoint("TOPLEFT", 8, -8)
+	v.newNameBox = nameBox
+	local newBtn = GoldBtn(left, "+ New List", 74, 22, function() FT:CreateListFromInput() end)
+	newBtn:SetPoint("TOPRIGHT", -8, -8)
+	v.newBtn = newBtn
+	nameBox:SetScript("OnEnterPressed", function(self) FT:CreateListFromInput(); self:ClearFocus() end)
+
+	local listArea = CreateFrame("Frame", nil, left)
+	listArea:SetPoint("TOPLEFT", 6, -38)
+	listArea:SetPoint("BOTTOMRIGHT", -6, 38)
+	listArea:EnableMouseWheel(true)
+	if listArea.SetClipsChildren then listArea:SetClipsChildren(true) end
+	v.listArea = listArea
+	v.listRows = {}
+	v.listScroll = 0
+	listArea:SetScript("OnMouseWheel", function(_, delta)
+		v.listScroll = math.max(0, (v.listScroll or 0) - (delta or 0))
+		FT:RefreshShoppingLists()
+	end)
+	local emptyL = listArea:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+	emptyL:SetPoint("TOP", 0, -30)
+	emptyL:SetWidth(SL_LEFT_W - 24)
+	emptyL:SetJustifyH("CENTER")
+	emptyL:SetTextColor(unpack(C.textMuted))
+	emptyL:SetText("No shopping lists yet.\nType a name and click + New List.")
+	v.leftEmpty = emptyL
+
+	local renBtn = GoldBtn(left, "Rename", 92, 22, function() FT:StartRename() end)
+	renBtn:SetPoint("BOTTOMLEFT", 8, 8)
+	v.renameBtn = renBtn
+	local delBtn = GoldBtn(left, "Delete", 92, 22, function() FT:DeleteClick() end)
+	delBtn:SetPoint("BOTTOMRIGHT", -8, 8)
+	v.deleteBtn = delBtn
+
+	-- inline rename box (replaces the new-list box while renaming)
+	local renBox = MakeEdit(left, SL_LEFT_W - 16 - 60, 22, "Rename list...")
+	renBox:SetPoint("TOPLEFT", 8, -8)
+	renBox:Hide()
+	v.renameBox = renBox
+	local renOk = GoldBtn(left, "Save", 56, 22, function() FT:CommitRename() end)
+	renOk:SetPoint("TOPRIGHT", -8, -8)
+	renOk:Hide()
+	v.renameOk = renOk
+	renBox:SetScript("OnEnterPressed", function(self) FT:CommitRename(); self:ClearFocus() end)
+	renBox:SetScript("OnEscapePressed", function(self) FT:CancelRename(); self:ClearFocus() end)
+
+	-- Right column
+	local right = T.CreateFrame("Frame", nil, v)
+	right:SetPoint("TOPLEFT", left, "TOPRIGHT", 8, 0)
+	right:SetPoint("BOTTOMRIGHT", 0, 0)
+	T.SkinInset(right)
+	v.right = right
+
+	local top = CreateFrame("Frame", nil, right)
+	top:SetPoint("TOPLEFT", 1, -1)
+	top:SetPoint("TOPRIGHT", -1, -1)
+	top:SetHeight(34)
+	local tbg = top:CreateTexture(nil, "BACKGROUND")
+	tbg:SetAllPoints()
+	tbg:SetColorTexture(unpack(C.headerBg))
+	v.topBar = top
+
+	v.selName = top:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+	v.selName:SetPoint("LEFT", 12, 0)
+	v.selName:SetWidth(170)
+	v.selName:SetJustifyH("LEFT")
+	v.selName:SetWordWrap(false)
+
+	local sendBtn = T.CreatePill(top, "Send to AH", 24, function() FT:SendSelectedToAH() end)
+	sendBtn:SetWidth(96)
+	sendBtn:SetActive(true)
+	sendBtn:SetPoint("RIGHT", -10, 0)
+	v.sendBtn = sendBtn
+
+	local addBox = MakeEdit(top, 200, 22, "Add item: name or ID...")
+	addBox:SetPoint("RIGHT", sendBtn, "LEFT", -10, 0)
+	v.addBox = addBox
+
+	-- autocomplete dropdown
+	local dd = T.CreateFrame("Frame", nil, right)
+	dd:SetPoint("TOPLEFT", addBox, "BOTTOMLEFT", 0, -2)
+	dd:SetWidth(260)
+	dd:SetFrameLevel(right:GetFrameLevel() + 20)
+	T.SkinPanel(dd, true)
+	dd:EnableMouse(true)
+	dd.rows = {}
+	dd:Hide()
+	v.dropdown = dd
+	v.matches = {}
+	addBox:SetScript("OnTextChanged", function(self)
+		local txt = self:GetText() or ""
+		if self.placeholder then self.placeholder:SetShown(txt == "") end
+		FT:UpdateAddDropdown(txt)
+	end)
+	addBox:SetScript("OnEnterPressed", function(self)
+		local m = v.matches[1]
+		if m then FT:AddItemToSelected(m.id) end
+		self:SetText("")
+		self:ClearFocus()
+		dd:Hide()
+	end)
+	addBox:SetScript("OnEscapePressed", function(self) self:ClearFocus(); dd:Hide() end)
+
+	-- item table header
+	local hdr = CreateFrame("Frame", nil, right)
+	hdr:SetPoint("TOPLEFT", top, "BOTTOMLEFT", 0, 0)
+	hdr:SetPoint("TOPRIGHT", top, "BOTTOMRIGHT", 0, 0)
+	hdr:SetHeight(24)
+	local hbg = hdr:CreateTexture(nil, "BACKGROUND")
+	hbg:SetAllPoints()
+	hbg:SetColorTexture(unpack(C.headerBg))
+	local hl = hdr:CreateTexture(nil, "BORDER")
+	hl:SetHeight(1)
+	hl:SetPoint("BOTTOMLEFT"); hl:SetPoint("BOTTOMRIGHT")
+	hl:SetColorTexture(unpack(C.lineMed))
+	v.itemHdr = hdr
+	local function H(text, point, x, align)
+		local fs = hdr:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+		fs:SetPoint(point, x, 0)
+		fs:SetJustifyH(align)
+		fs:SetTextColor(unpack(C.bronze))
+		fs:SetText(text)
+		return fs
+	end
+	H("Item", "LEFT", 12, "LEFT")
+	local hq = H("Quantity", "RIGHT", -262, "RIGHT"); hq:SetWidth(80); hq:SetJustifyH("CENTER")
+	local hu = H("Unit Price", "RIGHT", -172, "RIGHT"); hu:SetWidth(84)
+	local ho = H("On Hand", "RIGHT", -104, "RIGHT"); ho:SetWidth(62)
+	local ht = H("Total Cost", "RIGHT", -28, "RIGHT"); ht:SetWidth(74)
+
+	-- footer
+	local foot = CreateFrame("Frame", nil, right)
+	foot:SetPoint("BOTTOMLEFT", 1, 1)
+	foot:SetPoint("BOTTOMRIGHT", -1, 1)
+	foot:SetHeight(30)
+	local fbg = foot:CreateTexture(nil, "BACKGROUND")
+	fbg:SetAllPoints()
+	fbg:SetColorTexture(unpack(C.headerBg))
+	local fl = foot:CreateTexture(nil, "BORDER")
+	fl:SetHeight(1)
+	fl:SetPoint("TOPLEFT"); fl:SetPoint("TOPRIGHT")
+	fl:SetColorTexture(unpack(C.lineMed))
+	v.footer = foot
+	v.footItems = foot:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+	v.footItems:SetPoint("LEFT", 12, 0)
+	v.footCost = foot:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+	v.footCost:SetPoint("CENTER", 0, 0)
+	v.footBuy = foot:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+	v.footBuy:SetPoint("RIGHT", -12, 0)
+
+	local items = CreateFrame("Frame", nil, right)
+	items:SetPoint("TOPLEFT", hdr, "BOTTOMLEFT", 2, -2)
+	items:SetPoint("BOTTOMRIGHT", foot, "TOPRIGHT", -2, 2)
+	items:EnableMouseWheel(true)
+	if items.SetClipsChildren then items:SetClipsChildren(true) end
+	v.itemArea = items
+	v.itemRows = {}
+	v.itemScroll = 0
+	items:SetScript("OnMouseWheel", function(_, delta)
+		v.itemScroll = math.max(0, (v.itemScroll or 0) - (delta or 0))
+		FT:RefreshShoppingLists()
+	end)
+	v.rightEmpty = items:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+	v.rightEmpty:SetPoint("TOP", 0, -36)
+	v.rightEmpty:SetWidth(420)
+	v.rightEmpty:SetJustifyH("CENTER")
+	v.rightEmpty:SetTextColor(unpack(C.textMuted))
+
+	return v
+end
+
+function FT:AcquireListRow(i)
+	local v = self.shopView
+	local row = v.listRows[i]
+	if row then return row end
+	row = CreateFrame("Button", nil, v.listArea)
+	row:SetHeight(SL_LIST_ROW_H - 2)
+	row:SetPoint("LEFT", 0, 0)
+	row:SetPoint("RIGHT", 0, 0)
+	local bg = row:CreateTexture(nil, "BACKGROUND")
+	bg:SetAllPoints()
+	row.bg = bg
+	local accent = row:CreateTexture(nil, "BORDER")
+	accent:SetWidth(2)
+	accent:SetPoint("TOPLEFT"); accent:SetPoint("BOTTOMLEFT")
+	accent:SetColorTexture(0.95, 0.79, 0.37, 1)
+	accent:Hide()
+	row.accent = accent
+	row.nameFs = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+	row.nameFs:SetPoint("TOPLEFT", 10, -5)
+	row.nameFs:SetPoint("RIGHT", -6, 0)
+	row.nameFs:SetJustifyH("LEFT")
+	row.nameFs:SetWordWrap(false)
+	row.subFs = row:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+	row.subFs:SetPoint("BOTTOMLEFT", 10, 5)
+	row.subFs:SetPoint("RIGHT", -6, 0)
+	row.subFs:SetJustifyH("LEFT")
+	row.subFs:SetWordWrap(false)
+	row:SetScript("OnClick", function(self)
+		if self.listId then
+			CQ():SetActiveShoppingList(self.listId)
+			v.deleteArmed = nil
+			FT:CancelRename()
+			FT:RefreshShoppingLists()
+		end
+	end)
+	v.listRows[i] = row
+	return row
+end
+
+function FT:AcquireItemRow(i)
+	local v = self.shopView
+	local row = v.itemRows[i]
+	if row then return row end
+	row = CreateFrame("Frame", nil, v.itemArea)
+	row:SetHeight(SL_ROW_H)
+	row:SetPoint("LEFT", 0, 0)
+	row:SetPoint("RIGHT", 0, 0)
+	local bg = row:CreateTexture(nil, "BACKGROUND")
+	bg:SetAllPoints()
+	row.bg = bg
+	row.icon = T.CreateItemIcon(row, 22)
+	row.icon:SetPoint("LEFT", 10, 0)
+	row.nameFs = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+	row.nameFs:SetPoint("LEFT", row.icon, "RIGHT", 8, 0)
+	row.nameFs:SetPoint("RIGHT", row, "RIGHT", -350, 0)
+	row.nameFs:SetJustifyH("LEFT")
+	row.nameFs:SetWordWrap(false)
+
+	local function SmallBtn(label, color)
+		local b = CreateFrame("Button", nil, row)
+		b:SetSize(18, 20)
+		local fs = b:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+		fs:SetPoint("CENTER"); fs:SetText(color .. label .. "|r")
+		local hl = b:CreateTexture(nil, "HIGHLIGHT")
+		hl:SetAllPoints()
+		hl:SetColorTexture(0.95, 0.79, 0.37, 0.14)
+		return b
+	end
+	row.plus = SmallBtn("+", GOLD)
+	row.plus:SetPoint("RIGHT", row, "RIGHT", -306, 0)
+	row.minus = SmallBtn("-", MUTED)
+	row.minus:SetPoint("RIGHT", row, "RIGHT", -364, 0)
+	local qb = CreateFrame("EditBox", nil, row)
+	qb:SetSize(36, 20)
+	qb:SetPoint("RIGHT", row.plus, "LEFT", -2, 0)
+	qb:SetAutoFocus(false)
+	qb:SetNumeric(true)
+	qb:SetMaxLetters(4)
+	qb:SetFontObject(GameFontHighlightSmall)
+	qb:SetJustifyH("CENTER")
+	qb:SetTextColor(unpack(C.text))
+	T.SkinInset(qb)
+	row.qtyBox = qb
+	row.minus:SetPoint("RIGHT", qb, "LEFT", -2, 0)
+
+	local function Commit()
+		if not row.itemID then return end
+		local n = tonumber(qb:GetText())
+		if n then CQ():SetShoppingListItemQty(FT.shopView.selectedId, row.itemID, n) end
+		FT:RefreshShoppingLists()
+	end
+	qb:SetScript("OnEnterPressed", function(self) self:ClearFocus() end)
+	qb:SetScript("OnEditFocusLost", Commit)
+	qb:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
+	row.minus:SetScript("OnClick", function()
+		if row.itemID then CQ():SetShoppingListItemQty(v.selectedId, row.itemID, (row.qty or 1) - 1); FT:RefreshShoppingLists() end
+	end)
+	row.plus:SetScript("OnClick", function()
+		if row.itemID then CQ():SetShoppingListItemQty(v.selectedId, row.itemID, (row.qty or 1) + 1); FT:RefreshShoppingLists() end
+	end)
+
+	row.unitFs = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+	row.unitFs:SetPoint("RIGHT", row, "RIGHT", -172, 0)
+	row.unitFs:SetWidth(84); row.unitFs:SetJustifyH("RIGHT")
+	row.haveFs = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+	row.haveFs:SetPoint("RIGHT", row, "RIGHT", -104, 0)
+	row.haveFs:SetWidth(62); row.haveFs:SetJustifyH("RIGHT")
+	row.totalFs = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+	row.totalFs:SetPoint("RIGHT", row, "RIGHT", -28, 0)
+	row.totalFs:SetWidth(74); row.totalFs:SetJustifyH("RIGHT")
+
+	row.xBtn = SmallBtn("x", CORAL)
+	row.xBtn:SetPoint("RIGHT", row, "RIGHT", -6, 0)
+	row.xBtn:SetScript("OnClick", function()
+		if row.itemID then CQ():RemoveFromShoppingList(v.selectedId, row.itemID); FT:RefreshShoppingLists() end
+	end)
+	v.itemRows[i] = row
+	return row
+end
+
+function FT:UpdateAddDropdown(txt)
+	local v = self.shopView
+	local dd = v.dropdown
+	local matches = (v.selectedId and txt and txt ~= "") and CQ():SearchItems(txt, 8) or {}
+	v.matches = matches
+	for i = 1, #matches do
+		local row = dd.rows[i]
+		if not row then
+			row = CreateFrame("Button", nil, dd)
+			row:SetSize(252, 22)
+			row:SetPoint("TOPLEFT", dd, "TOPLEFT", 4, -4 - (i - 1) * 22)
+			row.icon = T.CreateItemIcon(row, 16)
+			row.icon:SetPoint("LEFT", 4, 0)
+			local fs = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+			fs:SetPoint("LEFT", row.icon, "RIGHT", 6, 0)
+			fs:SetPoint("RIGHT", -6, 0)
+			fs:SetJustifyH("LEFT")
+			fs:SetWordWrap(false)
+			row.text = fs
+			local hl = row:CreateTexture(nil, "HIGHLIGHT")
+			hl:SetAllPoints()
+			hl:SetColorTexture(0.95, 0.79, 0.37, 0.14)
+			row:SetScript("OnClick", function(self)
+				if self.itemID then FT:AddItemToSelected(self.itemID) end
+				v.addBox:SetText("")
+				dd:Hide()
+			end)
+			dd.rows[i] = row
+		end
+		local it = matches[i]
+		row.itemID = it.id
+		row.icon:SetItem(it.icon, it.q)
+		row.text:SetText(NS.QualityName(it.name, it.q))
+		row:Show()
+	end
+	for i = #matches + 1, #dd.rows do dd.rows[i]:Hide() end
+	if #matches > 0 then dd:SetHeight(8 + #matches * 22); dd:Show() else dd:Hide() end
+end
+
+function FT:AddItemToSelected(itemID)
+	local v = self.shopView
+	if not v.selectedId then return end
+	CQ():AddToShoppingList(v.selectedId, itemID, 1)
+	self:RefreshShoppingLists()
+end
+
+function FT:CreateListFromInput()
+	local v = self.shopView
+	local name = v.newNameBox:GetText()
+	local l = CQ():CreateShoppingList(name)
+	v.newNameBox:SetText("")
+	v.newNameBox:ClearFocus()
+	if l then CQ():SetActiveShoppingList(l.id) end
+	self:RefreshShoppingLists()
+	self:UpdateSubTabs()
+end
+
+function FT:StartRename()
+	local v = self.shopView
+	local l = v.selectedId and CQ():GetShoppingList(v.selectedId)
+	if not l then return end
+	v.newNameBox:Hide(); v.newBtn:Hide()
+	v.renameBox:SetText(l.name)
+	v.renameBox:Show(); v.renameOk:Show()
+	v.renameBox:SetFocus()
+	v.renameBox:HighlightText()
+end
+
+function FT:CommitRename()
+	local v = self.shopView
+	if not v.renameBox:IsShown() then return end
+	if v.selectedId then CQ():RenameShoppingList(v.selectedId, v.renameBox:GetText()) end
+	self:CancelRename()
+	self:RefreshShoppingLists()
+end
+
+function FT:CancelRename()
+	local v = self.shopView
+	if not v or not v.renameBox then return end
+	v.renameBox:Hide(); v.renameOk:Hide()
+	v.newNameBox:Show(); v.newBtn:Show()
+end
+
+-- Delete asks for confirmation: first click arms, second click deletes.
+function FT:DeleteClick()
+	local v = self.shopView
+	if not v.selectedId then return end
+	if v.deleteArmed == v.selectedId then
+		local l = CQ():GetShoppingList(v.selectedId)
+		CQ():DeleteShoppingList(v.selectedId)
+		v.deleteArmed = nil
+		if l then Print(string.format('Deleted shopping list "%s".', l.name)) end
+	else
+		v.deleteArmed = v.selectedId
+	end
+	self:RefreshShoppingLists()
+	self:UpdateSubTabs()
+end
+
+function FT:SendSelectedToAH()
+	local v = self.shopView
+	if not v or not v.selectedId then return 0 end
+	return CQ():SendShoppingListToAH(v.selectedId)
+end
+
+function FT:RefreshShoppingLists()
+	local v = self.shopView
+	if not v or not CQ() then return end
+	local lists = CQ():GetShoppingLists()
+	local active = CQ():GetActiveShoppingList()
+	v.selectedId = active and active.id or nil
+
+	-- left list
+	local vis = math.max(1, math.floor(((v.listArea:GetHeight() or 300)) / SL_LIST_ROW_H))
+	local maxOff = math.max(0, #lists - vis)
+	v.listScroll = math.min(v.listScroll or 0, maxOff)
+	for i = 1, math.max(#v.listRows, math.min(#lists, vis + 1)) do
+		local row = self:AcquireListRow(i)
+		local l = (i <= vis + 1) and lists[i + v.listScroll] or nil
+		if l then
+			row.listId = l.id
+			row:ClearAllPoints()
+			row:SetPoint("TOPLEFT", 0, -((i - 1) * SL_LIST_ROW_H))
+			row:SetPoint("TOPRIGHT", 0, -((i - 1) * SL_LIST_ROW_H))
+			local s = CQ():GetShoppingListSummary(l.id)
+			local sel = l.id == v.selectedId
+			row.nameFs:SetText((sel and GOLD or WHITE) .. l.name .. "|r")
+			row.subFs:SetText(string.format("%d item%s  |cff6e6354-|r  %s", s.totalItems, s.totalItems == 1 and "" or "s",
+				s.totalCost > 0 and NS.FormatMoney(s.totalCost, true) or "--"))
+			if sel then
+				row.bg:SetColorTexture(unpack(C.rowSelect))
+				row.accent:Show()
+			else
+				row.bg:SetColorTexture(i % 2 == 0 and C.rowAlt[1] or 0, i % 2 == 0 and C.rowAlt[2] or 0, i % 2 == 0 and C.rowAlt[3] or 0, i % 2 == 0 and C.rowAlt[4] or 0)
+				row.accent:Hide()
+			end
+			row:Show()
+		else
+			row.listId = nil
+			row:Hide()
+		end
+	end
+	v.leftEmpty:SetShown(#lists == 0)
+	v.renameBtn:SetActive(false)
+	v.deleteBtn:SetActive(v.deleteArmed ~= nil and v.deleteArmed == v.selectedId)
+	v.deleteBtn.text:SetText(v.deleteArmed and v.deleteArmed == v.selectedId and "Confirm?" or "Delete")
+
+	-- right side
+	if not active then
+		v.selName:SetText(MUTED .. "No list selected|r")
+		for _, r in ipairs(v.itemRows) do r:Hide() end
+		v.rightEmpty:SetText("Create a shopping list on the left to get started.")
+		v.rightEmpty:Show()
+		v.footItems:SetText(""); v.footCost:SetText(""); v.footBuy:SetText("")
+		v.sendBtn:SetAlpha(0.5)
+		return
+	end
+	v.sendBtn:SetAlpha(1)
+	v.selName:SetText(GOLD .. active.name .. "|r")
+	local s = CQ():GetShoppingListSummary(active.id)
+	local ivis = math.max(1, math.floor(((v.itemArea:GetHeight() or 300)) / SL_ROW_H))
+	local imax = math.max(0, #s.items - ivis)
+	v.itemScroll = math.min(v.itemScroll or 0, imax)
+	for i = 1, math.max(#v.itemRows, math.min(#s.items, ivis + 1)) do
+		local row = self:AcquireItemRow(i)
+		local it = (i <= ivis + 1) and s.items[i + v.itemScroll] or nil
+		if it then
+			row.itemID = it.itemID
+			row.qty = it.qty
+			row:ClearAllPoints()
+			row:SetPoint("TOPLEFT", 0, -((i - 1) * SL_ROW_H))
+			row:SetPoint("TOPRIGHT", 0, -((i - 1) * SL_ROW_H))
+			local E = NS.Engine
+			local meta = E and E.byId and E.byId[it.itemID]
+			row.icon:SetItem(it.icon, meta and meta.q or 1)
+			row.nameFs:SetText(NS.QualityName(it.name, meta and meta.q or 1) .. (it.isVendor and (MUTED .. "  vendor|r") or ""))
+			if not (row.qtyBox.HasFocus and row.qtyBox:HasFocus()) then row.qtyBox:SetText(tostring(it.qty)) end
+			if it.unitCost > 0 then
+				row.unitFs:SetText(NS.FormatMoney(it.unitCost, true))
+			else
+				row.unitFs:SetText(MUTED .. "--|r")
+			end
+			row.haveFs:SetText((it.have >= it.qty and EMERALD or WHITE) .. tostring(it.have) .. "|r")
+			row.totalFs:SetText(it.totalCost > 0 and NS.FormatMoney(it.totalCost, true) or (MUTED .. "--|r"))
+			row.bg:SetColorTexture(i % 2 == 0 and C.rowAlt[1] or 0, i % 2 == 0 and C.rowAlt[2] or 0, i % 2 == 0 and C.rowAlt[3] or 0, i % 2 == 0 and C.rowAlt[4] or 0)
+			row:Show()
+		else
+			row.itemID = nil
+			row:Hide()
+		end
+	end
+	if #s.items == 0 then
+		v.rightEmpty:SetText("This list is empty. Use Add Item above, or + List on a starred item.")
+		v.rightEmpty:Show()
+	else
+		v.rightEmpty:Hide()
+	end
+	v.footItems:SetText(MUTED .. "Total items  |r" .. WHITE .. s.totalItems .. "|r" .. MUTED .. "  (" .. s.totalUnits .. " units)|r")
+	v.footCost:SetText(MUTED .. "Total cost  |r" .. NS.FormatMoney(s.totalCost))
+	v.footBuy:SetText(MUTED .. "Still to buy  |r" .. GOLD .. NS.FormatMoney(s.stillToBuy) .. "|r")
 end

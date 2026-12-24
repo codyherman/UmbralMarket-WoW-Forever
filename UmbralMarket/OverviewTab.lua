@@ -113,6 +113,7 @@ local ROW_H = 34
 -- Detail pane KPI grid geometry (left side of the 160px pane; the chart starts 16px to its right)
 local KPI_X, KPI_TOP = 12, -54
 local KPI_W, KPI_H, KPI_GAP = 134, 46, 6
+local DETAIL_H = 212
 local KPI_RIGHT = KPI_X + 3 * KPI_W + 2 * KPI_GAP -- 426
 local VISIBLE_ROWS = 14
 
@@ -332,11 +333,11 @@ function OV:Create(parent)
 	end)
 	self.colBtn = colBtn
 
-	-- 4) Bottom Item Detail Pane (160px tall)
+	-- 4) Bottom Item Detail Pane (212px tall since v1.1.0: roomier stock-chart style price chart)
 	local detail = T.CreateFrame("Frame", nil, f)
 	detail:SetPoint("BOTTOMLEFT", 0, 0)
 	detail:SetPoint("BOTTOMRIGHT", 0, 0)
-	detail:SetHeight(160)
+	detail:SetHeight(212)
 	T.SkinPanel(detail, true)
 	detail:EnableMouse(true)
 	detail:SetScript("OnMouseUp", function() OV:ClearSelection() end)
@@ -446,6 +447,17 @@ function OV:Create(parent)
 			self.kpiCells[idx] = cell
 		end
 	end
+	-- v1.1.0: spread the 2 x 3 KPI grid down the taller detail pane (top row stays put)
+	local kpiGapY = KPI_GAP + floor(((DETAIL_H - 10) - (54 + 2 * KPI_H + KPI_GAP)) * 0.5)
+	for r = 1, 2 do
+		for c = 1, 3 do
+			local cell = self.kpiCells[(r - 1) * 3 + c]
+			cell:SetHeight(KPI_H + 8)
+			cell:ClearAllPoints()
+			cell:SetPoint("TOPLEFT", KPI_X + (c - 1) * (KPI_W + KPI_GAP), KPI_TOP - (r - 1) * (KPI_H + 8 + kpiGapY))
+		end
+	end
+
 	local kpiLabels = { "PRICE NOW", "7-DAY AVG", "SOLD / DAY", "GOLD / DAY", "AH STOCK", "7D RANGE" }
 	for i, t in ipairs(kpiLabels) do self.kpiCells[i].label:SetText(t) end
 
@@ -470,6 +482,37 @@ function OV:Create(parent)
 	clr:SetWidth(max(44, clr:GetWidth() - 8))
 	clr:SetPoint("TOPRIGHT", -rx - 6, -8)
 	self.btnClear = clr
+
+	-- v1.1.0: "View Craft" (left of Clear) when the selected item has a recipe you know
+	local vcb = T.CreatePill(detail, "View Craft", 20, function()
+		local it = OV.selectedItem
+		if it and it.id and NS.UI and NS.UI.OpenRecipeInCrafts then NS.UI:OpenRecipeInCrafts(it.id) end
+	end)
+	vcb:SetWidth(78)
+	vcb:SetPoint("RIGHT", clr, "LEFT", -4, 0)
+	vcb:SetScript("OnEnter", function(self)
+		if GameTooltip then
+			GameTooltip:SetOwner(self, "ANCHOR_TOP")
+			GameTooltip:SetText("View Craft", 0.95, 0.79, 0.37)
+			GameTooltip:AddLine("Open the recipe for this item in Cooldowns & Crafts.", 0.8, 0.75, 0.65, true)
+			GameTooltip:Show()
+		end
+	end)
+	vcb:SetScript("OnLeave", function() if GameTooltip then GameTooltip:Hide() end end)
+	vcb:Hide()
+	self.viewCraftBtn = vcb
+
+	-- v1.1.0: add the selected item to the active Shopping List (Favorites > Shopping Lists)
+	local slb = T.CreatePill(detail, "+ Shopping List", 20, function()
+		local it = OV.selectedItem
+		if not it or not it.id or not NS.CraftQueue then return end
+		local l = NS.CraftQueue:AddToShoppingList(nil, it.id, 1)
+		if l and NS.Print then NS.Print(string.format('Added %s to "%s".', it.name or "item", l.name)) end
+	end)
+	slb:SetWidth(104)
+	slb:SetPoint("RIGHT", vcb, "LEFT", -4, 0)
+	slb:Hide()
+	self.shopListBtn = slb
 
 	self.detChart = NS.Sparkline.CreateDetailChart(detail)
 	self.detChart:SetPoint("TOPLEFT", KPI_RIGHT + 16, -32)
@@ -598,12 +641,15 @@ function OV:Create(parent)
 
 	-- Scrollable Rows Area (virtualized FauxScrollFrame style for instant 60 FPS scrolling)
 	local listArea = CreateFrame("Frame", nil, gridBox)
-	listArea:SetPoint("TOPLEFT", hdr, "BOTTOMLEFT", 0, 0)
-	listArea:SetPoint("BOTTOMRIGHT", gridBox, "BOTTOMRIGHT", -18, 1)
+	-- v1.1.0: inner padding so rows/stars never sit tight against the list box border
+	listArea:SetPoint("TOPLEFT", hdr, "BOTTOMLEFT", 3, -2)
+	listArea:SetPoint("BOTTOMRIGHT", gridBox, "BOTTOMRIGHT", -18, 6)
 	listArea:EnableMouseWheel(true)
 	listArea:EnableMouse(true)
 	listArea:SetScript("OnMouseUp", function() OV:ClearSelection() end)
 	self.listArea = listArea
+	if listArea.SetClipsChildren then listArea:SetClipsChildren(true) end -- keep rows from drawing past the list edge
+	if gridBox.SetClipsChildren then gridBox:SetClipsChildren(true) end -- keep rows from drawing past the list edge
 
 	-- Gold drop-line indicator shown while a column header is being dragged
 	local drop = hdr:CreateTexture(nil, "OVERLAY")
@@ -1998,15 +2044,30 @@ end
 -- only filters that hide it are cleared (keeping the current sort order).
 function OV:SelectItemInList(it)
 	if not it then return false end
+	if type(it) == "number" then
+		local E = NS.Engine
+		if E and not E.ready and E.Build then E:Build() end
+		it = E and E.byId and E.byId[it] or nil
+		if not it then return false end
+	end
 	local function find()
 		for _, row in ipairs(self.filtered or {}) do
 			if SameItem(row, it) or row.id == it.id then return row end
 		end
 		return nil
 	end
+	if NS.UI then
+		if not NS.UI.frame then NS.UI:Create() end
+		if NS.db.activeTab ~= "overview" or not (NS.UI.frame and NS.UI.frame:IsShown()) then
+			NS.UI:ShowTab("overview")
+		end
+		if NS.UI.frame then
+			NS.UI.frame:Show()
+			if NS.UI.frame.Raise then pcall(NS.UI.frame.Raise, NS.UI.frame) end
+		end
+	end
 	self.selectedItem = it
 	self.userCleared = false
-	if NS.UI and NS.UI.frame and NS.db.activeTab ~= "overview" then NS.UI:ShowTab("overview") end
 	self:RefreshRows()
 	local row = find()
 	if not row then
@@ -2095,6 +2156,56 @@ function OV:ClearSelection()
 	self:UpdateTileSelection()
 end
 
+-- v1.1.0: the RANGE KPI never truncates with "...": full compact money first, then drop copper from
+-- silver amounts >= 10s, then also drop the % change, then whole silver / gold only.
+local function StripColors(t)
+	return (tostring(t or ""):gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", ""))
+end
+local function RangeMoneyTight(copper)
+	local v = floor(math.abs(copper or 0) + 0.5)
+	local g = floor(v / 10000)
+	local sv = floor((v % 10000) / 100)
+	if g == 0 and sv >= 10 then return "|cffc9d0d8" .. sv .. "|r|cff978a73s|r" end
+	return NS.FormatMoney(copper, true)
+end
+local function RangeMoneyWhole(copper)
+	local v = floor(math.abs(copper or 0) + 0.5)
+	local g = floor(v / 10000)
+	local sv = floor((v % 10000) / 100)
+	if g >= 1 then return "|cfff3c95f" .. g .. "|r|cffc9a36bg|r" end
+	if sv >= 1 then return "|cffc9d0d8" .. sv .. "|r|cff978a73s|r" end
+	return NS.FormatMoney(copper, true)
+end
+function FitRangeText(fs, lo, hi, change)
+	-- the value is anchored LEFT 10 .. RIGHT -6 inside a fixed KPI_W cell
+	local avail = KPI_W - 16
+	local function W(t)
+		if fs and fs.SetText and fs.GetStringWidth then
+			local prev = fs.GetText and fs:GetText()
+			fs:SetText(t)
+			local w = fs:GetStringWidth() or 0
+			if prev ~= nil then fs:SetText(prev) end
+			-- mock / unloaded fonts can report 0: fall back to a character estimate
+			if w <= 0 then w = #StripColors(t) * 6 end
+			return w
+		end
+		return #StripColors(t) * 6
+	end
+	local pct = change and ("  " .. NS.FormatPct(change, true)) or ""
+	local sep = " |cff978a73-|r "
+	local cands = {
+		NS.FormatMoney(lo, true) .. sep .. NS.FormatMoney(hi, true) .. pct,
+		RangeMoneyTight(lo) .. sep .. RangeMoneyTight(hi) .. pct,
+		RangeMoneyTight(lo) .. sep .. RangeMoneyTight(hi),
+		RangeMoneyWhole(lo) .. sep .. RangeMoneyWhole(hi),
+	}
+	for _, t in ipairs(cands) do
+		if W(t) <= avail then return t end
+	end
+	return cands[#cands]
+end
+OV.FitRangeText = FitRangeText
+
 function OV:SetRange(rangeId)
 	if not RANGE_SECS[rangeId] then return end
 	self.detailMode = rangeId
@@ -2125,6 +2236,22 @@ function OV:UpdateDetail()
 	local it = self.selectedItem
 	self:UpdateRangeButtons()
 	if self.btnClear then self.btnClear:SetShown(it ~= nil) end
+	if self.viewCraftBtn then
+		local show = false
+		if it and it.id and NS.CraftsTab and NS.CraftsTab.HasKnownRecipeForItem then
+			local ok, known = pcall(NS.CraftsTab.HasKnownRecipeForItem, NS.CraftsTab, it.id)
+			show = ok and known == true
+		end
+		self.viewCraftBtn:SetShown(show)
+	end
+	if self.shopListBtn then
+		self.shopListBtn:SetShown(it ~= nil and it.id ~= nil)
+		local anchor = (self.viewCraftBtn and self.viewCraftBtn:IsShown()) and self.viewCraftBtn or self.btnClear
+		if anchor then
+			self.shopListBtn:ClearAllPoints()
+			self.shopListBtn:SetPoint("RIGHT", anchor, "LEFT", -4, 0)
+		end
+	end
 
 	if not it then
 		self.detIcon:SetItem(nil, 1)
@@ -2161,8 +2288,7 @@ function OV:UpdateDetail()
 	st = st or {}
 	K[6].label:SetText(tostring(rangeId):upper() .. " RANGE")
 	if st.lo and st.hi and (st.lo > 0 or st.hi > 0) then
-		K[6].value:SetText(NS.FormatMoney(st.lo, true) .. " |cff978a73-|r " .. NS.FormatMoney(st.hi, true)
-			.. (st.change and ("  " .. NS.FormatPct(st.change, true)) or ""))
+		K[6].value:SetText(FitRangeText(K[6].value, st.lo, st.hi, st.change))
 	else
 		K[6].value:SetText("|cff6e6354--|r")
 	end

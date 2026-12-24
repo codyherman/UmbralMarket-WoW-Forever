@@ -76,17 +76,18 @@ function UI:Create()
 	subtitle:SetTextColor(unpack(C.bronze))
 	self.subtitle = subtitle
 
-	-- Main navigation tabs
+	-- Main navigation tabs (v1.1.0: Dashboard is Tab 1, default front page)
 	local tabDefs = {
-		{ id = "overview", label = "Market Grid" },
-		{ id = "bubble",   label = "Bubble Chart" },
-		{ id = "crafts",   label = "Cooldowns & Crafts" },
-		{ id = "raid",     label = "Raid Guide" },
-		{ id = "favorites", label = "Favorites" }, -- v1.0.4: Favorites is its own top-level tab
+		{ id = "dashboard", label = "Dashboard" },
+		{ id = "overview",  label = "Auction House" },
+		{ id = "bubble",    label = "Bubble Chart" },
+		{ id = "crafts",    label = "Cooldowns & Crafts" },
+		{ id = "raid",      label = "Raid Guide" },
+		{ id = "favorites", label = "Favorites" },
 	}
 	self.tabBtns = {}
-	-- v1.0.4: five tabs now; start a bit earlier and tighten gaps so Favorites clears the freshness text at min width
-	local tx = 270
+	-- v1.1.0: six tabs; start at 238 with tight 14px horizontal pill padding + 3px gaps so all 6 clear freshness at MIN_W
+	local tx = 238
 	for _, td in ipairs(tabDefs) do
 		local tabId = td.id -- captured per tab
 		local b = T.CreatePill(f, td.label, 26, function()
@@ -95,16 +96,18 @@ function UI:Create()
 		if tabId == "favorites" then
 			local st = b:CreateTexture(nil, "OVERLAY")
 			st:SetSize(13, 13)
-			st:SetPoint("LEFT", 8, 0)
+			st:SetPoint("LEFT", 7, 0)
 			st:SetTexture(NS.STAR_TEXTURE)
 			b.star = st
 			b.text:ClearAllPoints()
 			b.text:SetPoint("LEFT", st, "RIGHT", 4, 0)
-			b:SetWidth(math.max(52, (b.text:GetStringWidth() or 54) + 20) + 17) -- room for the star (width not laid out yet)
+			b:SetWidth(math.max(48, (b.text:GetStringWidth() or 52) + 14) + 16)
 			NS.PaintStar(st, true, false)
+		else
+			b:SetWidth(math.max(48, (b.text:GetStringWidth() or 40) + 14))
 		end
 		b:SetPoint("TOPLEFT", tx, -34)
-		tx = tx + b:GetWidth() + 4
+		tx = tx + b:GetWidth() + 3
 		self.tabBtns[td.id] = b
 	end
 
@@ -122,6 +125,26 @@ function UI:Create()
 	fresh:SetPoint("RIGHT", close, "LEFT", -8, 0)
 	fresh:SetTextColor(unpack(C.textMuted))
 	self.fresh = fresh
+
+	-- v1.1.0: live player gold in the top-right, left of the close button.
+	-- BetterBags chrome: the close button sits in the title band, so the gold sits in that band too,
+	-- well clear of the tab row and the freshness badge below it. Without chrome the close button is
+	-- in the tab row, so the freshness badge moves left to sit beside the gold.
+	-- v1.1.0: own child frame raised above the BetterBags / ButtonFrame chrome (NineSlice, title band),
+	-- which otherwise draws over FontStrings parented straight to the window.
+	local goldFrame = CreateFrame("Frame", nil, f)
+	goldFrame:SetSize(170, 18)
+	if goldFrame.SetFrameLevel and f.GetFrameLevel then
+		goldFrame:SetFrameLevel((f:GetFrameLevel() or 1) + 15)
+	end
+	if goldFrame.SetFrameStrata and f.GetFrameStrata then goldFrame:SetFrameStrata(f:GetFrameStrata()) end
+	self.headerGoldFrame = goldFrame
+	local goldFS = goldFrame:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+	goldFS:SetPoint("RIGHT", goldFrame, "RIGHT", 0, 0)
+	goldFS:SetJustifyH("RIGHT")
+	self.headerGold = goldFS
+	self.closeButton = close
+	f.CloseButton = f.CloseButton or close
 
 	-- Header divider
 	local hdiv = f:CreateTexture(nil, "BORDER")
@@ -151,7 +174,7 @@ function UI:Create()
 		if ok and type(v) == "string" and v ~= "" then ver = v end
 	end
 	ver = ver or NS.version or ""
-	credit:SetText("|cfff3c95fv" .. ver .. "|r  |cff6e6354||r  |cffc9a36bData by Umbral Market (umbralmarket.com/forever)|r")
+	credit:SetText("|cfff3c95fv" .. ver .. "|r  |cff6e6354·|r  |cffc9a36bData by Umbral Market (umbralmarket.com/forever)|r")
 	UI.creditText = credit
 
 	local hint = footer:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
@@ -169,18 +192,49 @@ function UI:Create()
 		fresh:SetPoint("TOPRIGHT", f, "TOPRIGHT", -16, -40)
 	end
 
+	goldFrame:ClearAllPoints()
+	if rawget(f, "bbChrome") then
+		goldFrame:SetPoint("RIGHT", close, "LEFT", -8, 0)
+	else
+		goldFrame:SetPoint("RIGHT", close, "LEFT", -6, 0)
+		fresh:ClearAllPoints()
+		fresh:SetPoint("RIGHT", goldFrame, "LEFT", -12, 0)
+	end
+	self:UpdateHeaderGold()
+	if type(CreateFrame) == "function" and not self.goldEvents then
+		local ok, gf = pcall(CreateFrame, "Frame")
+		if ok and gf then
+			self.goldEvents = gf
+			pcall(gf.RegisterEvent, gf, "PLAYER_MONEY")
+			pcall(gf.RegisterEvent, gf, "PLAYER_LOGIN")
+			gf:SetScript("OnEvent", function() UI:UpdateHeaderGold() end)
+		end
+	end
+
 	-- Content area
 	local content = CreateFrame("Frame", nil, f)
 	content:SetPoint("TOPLEFT", 14, -68)
 	content:SetPoint("BOTTOMRIGHT", -14, 30)
 	self.content = content
 
+	-- v1.1.0: compact Settings pill on the right side of the tab row (left of the freshness badge)
+	local sb = T.CreatePill(f, "Settings", 26, function() UI:ShowTab("settings") end)
+	sb:SetWidth(math.max(48, (sb.text:GetStringWidth() or 44) + 14))
+	if self.fresh and rawget(f, "bbChrome") then
+		sb:SetPoint("RIGHT", self.fresh, "LEFT", -10, 0)
+	else
+		sb:SetPoint("TOPRIGHT", f, "TOPRIGHT", -150, -34)
+	end
+	self.tabBtns.settings = sb
+
 	self.tabs = {
+		dashboard = NS.DashboardTab:Create(content),
 		overview = NS.OverviewTab:Create(content),
 		bubble   = NS.BubbleTab:Create(content),
 		crafts   = NS.CraftsTab:Create(content),
 		raid     = NS.RaidTab:Create(content),
 		favorites = NS.FavoritesTab:Create(content),
+		settings = NS.SettingsTab:Create(content),
 	}
 
 	-- Bottom-right resize grip (double-click to reset)
@@ -213,6 +267,31 @@ function UI:Create()
 	return f
 end
 
+-- v1.1.0: live player gold readout (GetMoney), respects the showHeaderGold setting.
+function UI:UpdateHeaderGold()
+	local fs = self.headerGold
+	if not fs then return end
+	local show = not NS.GetSetting or NS.GetSetting("showHeaderGold") ~= false
+	if not show then
+		fs:Hide()
+		if self.headerGoldFrame then self.headerGoldFrame:Hide() end
+		return
+	end
+	if self.headerGoldFrame then self.headerGoldFrame:Show() end
+	local copper = 0
+	if type(GetMoney) == "function" then
+		local ok, m = pcall(GetMoney)
+		if ok and type(m) == "number" then copper = m end
+	end
+	fs:SetText((NS.FormatGold or NS.FormatMoney)(copper))
+	fs:Show()
+end
+
+function UI:Refresh()
+	self:UpdateHeaderMeta()
+	self:UpdateHeaderGold()
+end
+
 function UI:UpdateHeaderMeta()
 	local meta = NS.Engine.meta or {}
 	local label = meta.label or "Roleplay PvP"
@@ -230,21 +309,26 @@ end
 function UI:ShowTab(tabId)
 	if not self.frame then self:Create() end
 	if not NS.Engine.ready then NS.Engine:Build() end
-	tabId = tabId or NS.db.activeTab or "overview"
-	if not self.tabs[tabId] then tabId = "overview" end
+	tabId = tabId or NS.db.activeTab or "dashboard"
+	if not self.tabs[tabId] then tabId = "dashboard" end
 	NS.db.activeTab = tabId
 
 	for id, b in pairs(self.tabBtns) do b:SetActive(id == tabId) end
 	for id, pane in pairs(self.tabs) do pane:SetShown(id == tabId) end
 
 	self:UpdateHeaderMeta()
+	self:UpdateHeaderGold()
 	self.frame:Show()
 
-	if tabId == "overview" then NS.OverviewTab:Refresh()
+	if tabId == "dashboard" then NS.DashboardTab:Refresh()
+	elseif tabId == "overview" then NS.OverviewTab:Refresh()
 	elseif tabId == "bubble" then NS.BubbleTab:Refresh()
 	elseif tabId == "crafts" then NS.CraftsTab:Refresh()
 	elseif tabId == "raid" then NS.RaidTab:Refresh()
-	elseif tabId == "favorites" then NS.FavoritesTab:Refresh() end
+	elseif tabId == "favorites" then NS.FavoritesTab:Refresh()
+	elseif tabId == "settings" then NS.SettingsTab:Refresh() end
+	-- v1.1.0: docked Craft Queue on the right side of UmbralMarket (Cooldowns & Crafts tab only)
+	if NS.CraftQueue and NS.CraftQueue.RefreshMainQueue then pcall(NS.CraftQueue.RefreshMainQueue, NS.CraftQueue) end
 end
 
 function UI:Toggle()
@@ -252,7 +336,10 @@ function UI:Toggle()
 	if self.frame:IsShown() then
 		self.frame:Hide()
 	else
-		self:ShowTab(NS.db.activeTab or "overview")
+		-- v1.1.0 setting: openToDashboard (default on) always opens the Dashboard
+		local tab = NS.db.activeTab or "dashboard"
+		if not NS.GetSetting or NS.GetSetting("openToDashboard") ~= false then tab = "dashboard" end
+		self:ShowTab(tab)
 	end
 end
 
@@ -267,4 +354,46 @@ function UI:ApplyResetLayout()
 		NS.OverviewTab:LayoutColumns()
 		NS.OverviewTab:RenderVisibleRows()
 	end
+end
+
+-- v1.1.0: jump to an item's price chart in the Market Grid (from Crafts: View Chart, reagents, double-click).
+-- Switches to Market Grid, clears filters only if they hide the item, selects it, scrolls to it and
+-- shows its chart in the detail panel.
+function UI:OpenItemInMarket(itemID)
+	itemID = tonumber(itemID)
+	if not itemID then return false end
+	local E = NS.Engine
+	if E and not E.ready and E.Build then E:Build() end
+	local it = E and E.byId and E.byId[itemID] or nil
+	if not it then
+		if NS.Print then NS.Print("That item has no Auction House market data.") end
+		return false
+	end
+	if not self.frame then self:Create() end
+	self:ShowTab("overview")
+	if self.frame then
+		self.frame:Show()
+		if self.frame.Raise then pcall(self.frame.Raise, self.frame) end
+	end
+	local OV = NS.OverviewTab
+	if OV and OV.SelectItemInList then
+		return OV:SelectItemInList(it)
+	end
+	return false
+end
+
+-- v1.1.0: Auction House "View Craft" -> open the recipe that makes itemID in Cooldowns & Crafts.
+function UI:OpenRecipeInCrafts(itemID)
+	itemID = tonumber(itemID)
+	if not itemID or not NS.CraftsTab then return false end
+	if not self.frame then self:Create() end
+	local CT = NS.CraftsTab
+	local recipe = CT.FindRecipeForItem and CT:FindRecipeForItem(itemID) or nil
+	if not recipe then return false end
+	CT:OpenRecipe(recipe, true)
+	if self.frame then
+		self.frame:Show()
+		if self.frame.Raise then pcall(self.frame.Raise, self.frame) end
+	end
+	return true
 end

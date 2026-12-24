@@ -139,7 +139,24 @@ function RT:Create(parent)
 
 	self.groupList = side:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
 	self.groupList:SetPoint("TOPLEFT", 14, -188)
-	self.groupList:SetPoint("BOTTOMRIGHT", -14, 14)
+	self.groupList:SetPoint("BOTTOMRIGHT", -14, 44)
+	local sendRole = T.CreatePill(side, "Send Role to AH / Queue", 24, function()
+		local res = RT.lastResult
+		if res and NS.CraftQueue then NS.CraftQueue:SendRaidLines(res.lines, res.role and res.role.label) end
+	end)
+	sendRole:SetPoint("BOTTOMLEFT", 12, 10)
+	sendRole:SetPoint("BOTTOMRIGHT", -12, 10)
+	sendRole:SetActive(true)
+	sendRole:SetScript("OnEnter", function(self)
+		if GameTooltip then
+			GameTooltip:SetOwner(self, "ANCHOR_TOP")
+			GameTooltip:SetText("Send Role to AH / Queue", 0.95, 0.79, 0.37)
+			GameTooltip:AddLine("Craftable consumables go to the Craft Queue (mats flow into the AH Shopping List); the rest go straight to the AH Shopping List.", 0.8, 0.75, 0.65, true)
+			GameTooltip:Show()
+		end
+	end)
+	sendRole:SetScript("OnLeave", function() if GameTooltip then GameTooltip:Hide() end end)
+	self.sendRoleBtn = sendRole
 	self.groupList:SetJustifyH("LEFT")
 	self.groupList:SetJustifyV("TOP")
 	self.groupList:SetSpacing(3)
@@ -175,7 +192,7 @@ function RT:Create(parent)
 	HdrText("Consumable (cheapest alt auto-picked)", "LEFT", 10, "LEFT")
 	HdrText("Qty", "RIGHT", -196, "RIGHT")
 	HdrText("Unit Price", "RIGHT", -104, "RIGHT")
-	HdrText("Line Cost", "RIGHT", -12, "RIGHT")
+	HdrText("Line Cost", "RIGHT", -66, "RIGHT")
 
 	self.rows = {}
 	for i = 1, 14 do
@@ -218,7 +235,23 @@ function RT:Create(parent)
 		row.unitTxt:SetJustifyH("RIGHT")
 
 		row.subTxt = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-		row.subTxt:SetPoint("RIGHT", -12, 0)
+		row.subTxt:SetPoint("RIGHT", -66, 0)
+
+		-- v1.1.0: Queue (craftable) / + AH (buy) for this row's raid-night quantity
+		local qb = T.CreatePill(row, "Queue", 20, function(self)
+			local ld = row.lineData
+			if not ld or not ld.chosen or not NS.CraftQueue then return end
+			local how = NS.CraftQueue:AddConsumable(ld.chosen.id, max(1, ld.qty or 1))
+			if NS.Print then
+				NS.Print(string.format("Added %dx %s to %s.", max(1, ld.qty or 1), ld.chosen.name,
+					how == "queue" and "the Craft Queue" or "the AH Shopping List"))
+			end
+			RT:Refresh()
+		end)
+		qb:SetWidth(50)
+		qb:SetPoint("RIGHT", -8, 0)
+		qb:SetFrameLevel(row:GetFrameLevel() + 3)
+		row.queueBtn = qb
 		row.subTxt:SetJustifyH("RIGHT")
 
 		row:SetScript("OnEnter", function(self)
@@ -276,6 +309,7 @@ function RT:Refresh()
 
 	local res = NS.Engine:ComputeRaidRole(roleId, nightMode, opt)
 	if not res then return end
+	self.lastResult = res
 
 	self.roleTitle:SetText(res.role.label .. "  |cff978a73(" .. (nightMode == "progress" and "Progress" or "Relaxed") .. ")|r")
 	self.totalVal:SetText(NS.FormatMoney(res.total))
@@ -299,6 +333,11 @@ function RT:Refresh()
 			row.qtyTxt:SetText(ld.enabled and ("x" .. tostring(ld.qty)) or ("|cff6e6354(x" .. tostring(ld.qty) .. ")|r"))
 			row.unitTxt:SetText(NS.FormatMoney(ld.unit, true))
 			row.subTxt:SetText(ld.enabled and NS.FormatMoney(ld.subtotal, true) or "|cff6e6354--|r")
+			if row.queueBtn and NS.CraftQueue then
+				local craftable = NS.CraftQueue:FindCraftForItem(ld.chosen.id) ~= nil
+				row.queueBtn.text:SetText(craftable and "Queue" or "+ AH")
+				row.queueBtn:SetShown((ld.qty or 0) > 0)
+			end
 			row:SetAlpha(ld.enabled and 1.0 or 0.45)
 			row:Show()
 		else

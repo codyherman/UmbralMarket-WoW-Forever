@@ -327,13 +327,34 @@ end
 -- refresh, kept for 8 days): raw.hourly = { ts = {t1, t2, ...}, items = { [itemID] = {v1, v2, ...} } }
 -- (false = not listed at that snapshot). Plus hourly snapshots the addon records itself in
 -- UmbralMarketDB.hourlySnap while you play (same layout).
+-- v1.1.0: an hourly value is a plain price (legacy), a "price:listed" string, or {price, listed}.
+local function SplitHourlyValue(v)
+	if type(v) == "number" then return v, nil end
+	if type(v) == "string" then
+		local p, q = v:match("^%s*([%d%.]+)%s*:%s*(%d+)")
+		return tonumber(p), tonumber(q)
+	end
+	if type(v) == "table" then
+		local p = tonumber(v[1] or v.p or v.v or v.price)
+		local q = tonumber(v[2] or v.q or v.listed or v.qty)
+		return p, q
+	end
+	return nil, nil
+end
+
 local function CompactHourly(h, id, add)
 	if type(h) ~= "table" or type(h.ts) ~= "table" or type(h.items) ~= "table" then return end
 	local series = h.items[id]
 	if type(series) ~= "table" then return end
+	-- optional parallel listed arrays (hourly.listed[id] or hourly.qty[id])
+	local par = nil
+	if type(h.listed) == "table" and type(h.listed[id]) == "table" then par = h.listed[id]
+	elseif type(h.qty) == "table" and type(h.qty[id]) == "table" then par = h.qty[id] end
 	for i = 1, #h.ts do
-		local t, v = h.ts[i], series[i]
-		if type(t) == "number" and type(v) == "number" and v > 0 then add(t, v) end
+		local t = h.ts[i]
+		local v, q = SplitHourlyValue(series[i])
+		if q == nil and par then q = tonumber(par[i]) end
+		if type(t) == "number" and type(v) == "number" and v > 0 then add(t, v, q) end
 	end
 end
 
@@ -341,21 +362,37 @@ local function CollectHourly(raw, r)
 	local src = r.hh or r.hourly
 	if not src and type(raw.hourly) == "table" and type(raw.hourly.ts) ~= "table" then src = raw.hourly[r.id] end
 	local out, seen = {}, {}
-	local function add(t, v)
-		if seen[t] then return end
+	local function add(t, v, q)
+		if seen[t] then
+			-- same hour from two sources: keep a listed count if the stored one lacks it
+			if q ~= nil then
+				for _, e in ipairs(out) do
+					if e.t == t and e.q == nil then e.q = q end
+				end
+			end
+			return
+		end
 		seen[t] = true
-		out[#out + 1] = { t = t, v = v, hourly = true }
+		out[#out + 1] = { t = t, v = v, q = q, hourly = true }
 	end
 	if type(src) == "table" then
 	for k, pt in pairs(src) do
-		local t, v
+		local t, v, q
 		if type(pt) == "table" then
 			t = pt.t or pt.ts or pt[1]
-			v = pt.p or pt.v or pt.price or pt[2]
+			if pt.t or pt.ts or pt.p or pt.price or (type(pt[1]) == "number" and pt[1] > 1e9) then
+				v = pt.p or pt.v or pt.price or pt[2]
+				q = tonumber(pt.q or pt.listed or pt.qty or ((pt.t or pt.ts) and pt[3] or nil))
+			else
+				-- {price, listed}
+				v = pt[1]
+				q = tonumber(pt[2])
+			end
+			v = tonumber(v)
 		elseif type(pt) == "number" and type(k) == "number" and k > 1e9 then
 			t, v = k, pt
 		end
-		if type(t) == "number" and type(v) == "number" and v > 0 then add(t, v) end
+		if type(t) == "number" and type(v) == "number" and v > 0 then add(t, v, q) end
 	end
 	end
 	CompactHourly(raw.hourly, r.id, add)
@@ -387,7 +424,16 @@ function E:RecordHourlySnapshot(raw)
 			local series = h.items[id]
 			if type(series) ~= "table" then series = {}; h.items[id] = series end
 			for i = #series + 1, n do series[i] = false end
-			series[n + 1] = (type(r.mkt) == "number" and r.mkt > 0) and r.mkt or false
+			if type(r.mkt) == "number" and r.mkt > 0 then
+				-- v1.1.0: remember how many were listed too ({price, listed})
+				if type(r.qty) == "number" and r.qty >= 0 then
+					series[n + 1] = { r.mkt, r.qty }
+				else
+					series[n + 1] = r.mkt
+				end
+			else
+				series[n + 1] = false
+			end
 		end
 	end
 	for id, series in pairs(h.items) do
@@ -430,7 +476,8 @@ function E:BuildHistory(item, r, raw)
 	item.nowT = nowT
 	item.nowPoint = nil
 	if item.mkt and item.mkt > 0 and nowT > 0 then
-		item.nowPoint = { t = nowT, v = item.mkt, now = true }
+		-- v1.1.0: "Now" carries the live listed count so 24h / 3d hovers show "Listed: N"
+		item.nowPoint = { t = nowT, v = item.mkt, q = item.qty, now = true }
 	end
 end
 
@@ -606,11 +653,12 @@ function E:GetRangeSeries(item, rangeId)
 			-- keep the day's history point and add "Now" after it (as before)
 			if size < 86400 and last and last.b0 == bs and not last.daily then
 				last.t, last.v, last.now = np.t, np.v, true
+				if np.q ~= nil then last.q = np.q end
 			elseif not last or np.t > last.t then
-				src[#src + 1] = { t = np.t, v = np.v, now = true, b0 = bs, b1 = bs + size }
+				src[#src + 1] = { t = np.t, v = np.v, q = np.q, now = true, b0 = bs, b1 = bs + size }
 			else
 				-- now is older than the last daily stamp? keep it as the end point anyway
-				src[#src + 1] = { t = np.t, v = np.v, now = true, b0 = bs, b1 = bs + size }
+				src[#src + 1] = { t = np.t, v = np.v, q = np.q, now = true, b0 = bs, b1 = bs + size }
 			end
 		end
 		if size < 86400 and not hourlyData then partial = true end
@@ -643,6 +691,11 @@ function E:GetRangeSeries(item, rangeId)
 end
 
 function E:GetRaidItemPrice(itemId)
+	-- v1.1.0: fresh UmbralScan live price wins over the snapshot
+	if NS.GetLivePrice then
+		local ok, lp = pcall(NS.GetLivePrice, itemId)
+		if ok and type(lp) == "number" and lp > 0 then return lp end
+	end
 	local it = self.byId and self.byId[itemId]
 	if it and it.mkt and it.mkt > 0 then return it.mkt end
 	if self.raidCost and self.raidCost.prices and self.raidCost.prices[itemId] then

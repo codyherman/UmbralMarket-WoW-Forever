@@ -61,7 +61,7 @@ function MM:Init()
 	b:SetScript("OnEnter", function(self)
 		GameTooltip:SetOwner(self, "ANCHOR_LEFT")
 		GameTooltip:SetText("|cfff3c95fUmbral|r Market")
-		GameTooltip:AddLine("Left-click: toggle Market Grid", 1, 1, 1)
+		GameTooltip:AddLine("Left-click: toggle Auction House", 1, 1, 1)
 		GameTooltip:AddLine("Right-click: open Raid Guide", 0.9, 0.85, 0.7)
 		GameTooltip:AddLine("Drag: move button", 0.7, 0.7, 0.7)
 		local meta = NS.Engine and NS.Engine.meta
@@ -74,7 +74,15 @@ function MM:Init()
 	b:SetScript("OnLeave", function() GameTooltip:Hide() end)
 
 	UpdatePos(b)
-	if NS.db and NS.db.minimap and NS.db.minimap.hide then
-		b:Hide()
-	end
+	self:ApplyVisibility()
+end
+
+-- v1.1.0 setting: showMinimap (Settings tab) shows / hides the minimap button immediately.
+function MM:ApplyVisibility()
+	local b = self.button
+	if not b then return end
+	local show = true
+	if NS.GetSetting and NS.GetSetting("showMinimap") == false then show = false end
+	if NS.db and NS.db.minimap and NS.db.minimap.hide then show = false end
+	if show then b:Show() else b:Hide() end
 end

@@ -16,6 +16,8 @@ local HDR_H = 24
 -- moves about 3 rows, exactly like the Market Grid (which scrolls 3 rows per notch).
 local WHEEL_STEP = ROW_H * 3
 local ARROW_STEP = ROW_H
+-- v1.1.0: extra scroll room past the last row so it never touches the bottom edge at max scroll
+local BOTTOM_SCROLL_PAD = 6
 
 -- Scrolls the recipe list by `px` pixels (positive = down), clamped to the scroll range.
 function CT:ScrollBy(px)
@@ -41,18 +43,21 @@ local function ForwardWheel(f)
 end
 CT.ForwardWheel = ForwardWheel
 
--- Column layout: fixed widths on the right, the recipe column takes the rest.
+-- Column layout: movable (drag header) & resizable (drag divider), persisted in NS.db.craftsColOrder / craftsColWidths.
 local COLS = {
-	{ key = "recipe", label = "Recipe",        align = "LEFT",   sort = "name" },
-	{ key = "prof",   label = "Profession",    align = "LEFT",   w = 104, sort = "prof" },
-	{ key = "cd",     label = "Cooldown",      align = "CENTER", w = 156, sort = "cdDays" },
-	{ key = "mats",   label = "Mats (AH)",     align = "RIGHT",  w = 90,  sort = "matsCost" },
-	{ key = "sell",   label = "Sell Price",    align = "RIGHT",  w = 90,  sort = "sellTotal" },
-	{ key = "profit", label = "Profit",        align = "RIGHT",  w = 92,  sort = "profit" },
-	{ key = "margin", label = "Margin",        align = "RIGHT",  w = 60,  sort = "margin" },
-	{ key = "ppd",    label = "Profit / Day",  align = "RIGHT",  w = 88,  sort = "profitPerDay" },
-	{ key = "spd",    label = "Sold / Day",    align = "RIGHT",  w = 66,  sort = "spd" },
+	{ key = "recipe", label = "Recipe",        align = "LEFT",   w = 210, minW = 120, maxW = 420, sort = "name" },
+	{ key = "prof",   label = "Profession",    align = "LEFT",   w = 104, minW = 68,  maxW = 180, sort = "prof" },
+	{ key = "cd",     label = "Cooldown",      align = "CENTER", w = 156, minW = 74,  maxW = 220, sort = "cdDays" },
+	{ key = "mats",   label = "Mats (AH)",     align = "RIGHT",  w = 90,  minW = 62,  maxW = 160, sort = "matsCost" },
+	{ key = "sell",   label = "Sell Price",    align = "RIGHT",  w = 90,  minW = 62,  maxW = 160, sort = "sellTotal" },
+	{ key = "profit", label = "Profit",        align = "RIGHT",  w = 92,  minW = 64,  maxW = 160, sort = "profit" },
+	{ key = "margin", label = "Margin",        align = "RIGHT",  w = 60,  minW = 48,  maxW = 120, sort = "margin" },
+	{ key = "ppd",    label = "Profit / Day",  align = "RIGHT",  w = 88,  minW = 62,  maxW = 160, sort = "profitPerDay" },
+	{ key = "spd",    label = "Sold / Day",    align = "RIGHT",  w = 66,  minW = 50,  maxW = 120, sort = "spd" },
 }
+local COL_BY_KEY = {}
+for _, c in ipairs(COLS) do COL_BY_KEY[c.key] = c end
+CT.COLS = COLS
 
 local PROF_ORDER = { "Alchemy", "Blacksmithing", "Cooking", "Enchanting", "Engineering", "First Aid",
 	"Leatherworking", "Tailoring", "Jewelcrafting", "Mining", "Fishing", "Herbalism", "Skinning" }
@@ -373,6 +378,41 @@ function CT:Create(parent)
 	end
 	self.knownBtn, self.notKnownBtn = knownBtn, notKnownBtn
 
+	-- v1.1.0: compact "Filters v" dropdown (Sort by profit / Profitable only / Vendor net / Hide < 1 sold/day)
+	local filtersBtn = T.CreatePill(bar2, "Filters v", 20, function()
+		CT:ToggleFiltersMenu()
+	end)
+	filtersBtn:SetPoint("RIGHT", knownBtn, "LEFT", -8, 0)
+	filtersBtn:SetScript("OnEnter", function(self)
+		if not GameTooltip then return end
+		GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+		GameTooltip:SetText("Filters", 0.953, 0.788, 0.373)
+		GameTooltip:AddLine("Sort by profit, show profitable recipes only, price reagents at the vendor when cheaper, or hide recipes that sell less than once a day.", 0.92, 0.89, 0.82, true)
+		GameTooltip:Show()
+	end)
+	filtersBtn:SetScript("OnLeave", function(self)
+		self:SetActive(self.active)
+		if GameTooltip then GameTooltip:Hide() end
+	end)
+	self.filtersBtn = filtersBtn
+
+	-- v1.1.0: toggle for the Craft Queue panel docked on the right side of UmbralMarket
+	local qToggle = T.CreatePill(bar2, "Queue", 20, function()
+		if NS.CraftQueue and NS.CraftQueue.ToggleMainQueue then NS.CraftQueue:ToggleMainQueue() end
+		CT:UpdateQueueToggle()
+	end)
+	qToggle:SetWidth(78)
+	qToggle:SetPoint("RIGHT", filtersBtn, "LEFT", -8, 0)
+	qToggle:SetScript("OnEnter", function(self)
+		if not GameTooltip then return end
+		GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+		GameTooltip:SetText("Craft Queue", 0.95, 0.79, 0.37)
+		GameTooltip:AddLine("Show or hide the Craft Queue panel on the right side of UmbralMarket.", 0.8, 0.75, 0.65, true)
+		GameTooltip:Show()
+	end)
+	qToggle:SetScript("OnLeave", function() if GameTooltip then GameTooltip:Hide() end; CT:UpdateQueueToggle() end)
+	self.queueToggleBtn = qToggle
+
 	local countLbl = bar2:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
 	countLbl:SetPoint("RIGHT", knownBtn, "LEFT", -12, 0)
 	countLbl:SetTextColor(unpack(C.textMuted))
@@ -382,6 +422,8 @@ function CT:Create(parent)
 
 	summary:ClearAllPoints()
 	summary:SetPoint("LEFT", kx + 10, 0)
+	countLbl:ClearAllPoints()
+	countLbl:SetPoint("RIGHT", self.queueToggleBtn or filtersBtn, "LEFT", -12, 0)
 	summary:SetPoint("RIGHT", countLbl, "LEFT", -12, 0)
 
 	-- 3) Bottom detail pane
@@ -394,8 +436,9 @@ function CT:Create(parent)
 	detail:SetScript("OnMouseUp", function() CT:ClearSelection() end)
 	self.detail = detail
 
-	self.detIcon = T.CreateItemIcon(detail, 34)
-	self.detIcon:SetPoint("TOPLEFT", 12, -12)
+	self.detIcon = T.CreateItemIcon(detail, 36)
+	-- v1.1.0: ~12px breathing room inside the panel's rounded border (edge art is ~10px)
+	self.detIcon:SetPoint("TOPLEFT", 22, -16)
 	local iconBtn = self.detIcon
 	if iconBtn.EnableMouse then iconBtn:EnableMouse(true) end
 	iconBtn:SetScript("OnEnter", function(self)
@@ -434,30 +477,336 @@ function CT:Create(parent)
 	self.detStar:SetPoint("LEFT", self.detTitle, "LEFT", 0, 0)
 	self.detStar:SetFrameLevel(detail:GetFrameLevel() + 5)
 
+	-- v1.1.0: compact "View Chart" button pinned to the right edge of the left detail column
+	-- (the reagents box starts at x = 452), so long recipe names never run into it.
+	local vc = T.CreatePill(detail, "", 22, function()
+		local it = CT.selected
+		if it and it.id and NS.UI and NS.UI.OpenItemInMarket then NS.UI:OpenItemInMarket(it.id) end
+	end)
+	-- v1.1.0: cute compact mini-graph icon button (38 x 22, exact width of detIcon) under the icon
+	vc:SetWidth(38)
+	vc:SetHeight(22)
+	vc:SetPoint("TOPRIGHT", detail, "TOPLEFT", 440, -52)
+	if vc.text then vc.text:SetText(""); vc.text:Hide() end
+	if vc.SetBackdropBorderColor and C.gold then vc:SetBackdropBorderColor(C.gold[1], C.gold[2], C.gold[3], 0.9) end
+	if vc.SetFrameLevel then vc:SetFrameLevel(detail:GetFrameLevel() + 5) end
+	-- Draw a crisp mini bar-chart glyph inside the button (baseline + 4 ascending/wavy bars)
+	vc.bars = {}
+	if vc.CreateTexture then
+		local base = vc:CreateTexture(nil, "ARTWORK")
+		base:SetSize(24, 1)
+		base:SetPoint("BOTTOM", vc, "BOTTOM", 0, 4)
+		base:SetColorTexture(0.85, 0.72, 0.40, 0.55)
+		vc.barBase = base
+		local barSpecs = {
+			{ x = -9, h = 5,  r = 0.36, g = 0.76, b = 0.68 },
+			{ x = -3, h = 9,  r = 0.42, g = 0.84, b = 0.64 },
+			{ x =  3, h = 7,  r = 0.88, g = 0.74, b = 0.36 },
+			{ x =  9, h = 12, r = 0.98, g = 0.84, b = 0.42 },
+		}
+		for i, sp in ipairs(barSpecs) do
+			local bar = vc:CreateTexture(nil, "ARTWORK")
+			bar:SetSize(4, sp.h)
+			bar:SetPoint("BOTTOM", vc, "BOTTOM", sp.x, 5)
+			bar:SetColorTexture(sp.r, sp.g, sp.b, 0.88)
+			bar._col = sp
+			vc.bars[i] = bar
+		end
+	end
+	vc:SetScript("OnEnter", function(self)
+		if self.SetBackdropColor and C.gold then self:SetBackdropColor(C.gold[1] * 0.35, C.gold[2] * 0.35, C.gold[3] * 0.30, 0.96) end
+		if self.SetBackdropBorderColor then self:SetBackdropBorderColor(1, 0.9, 0.52, 1) end
+		for _, bar in ipairs(self.bars or {}) do
+			local sp = bar._col
+			bar:SetColorTexture(min(1, sp.r + 0.12), min(1, sp.g + 0.12), min(1, sp.b + 0.12), 1)
+		end
+		if GameTooltip then
+			GameTooltip:SetOwner(self, "ANCHOR_TOP")
+			GameTooltip:SetText("View Chart", 0.95, 0.79, 0.37)
+			GameTooltip:AddLine("Open this item's price chart in Auction House.", 0.8, 0.75, 0.65, true)
+			GameTooltip:Show()
+		end
+	end)
+	vc:SetScript("OnLeave", function(self)
+		self:SetActive(self.active)
+		if self.SetBackdropBorderColor and C.gold then self:SetBackdropBorderColor(C.gold[1], C.gold[2], C.gold[3], 0.9) end
+		for _, bar in ipairs(self.bars or {}) do
+			local sp = bar._col
+			bar:SetColorTexture(sp.r, sp.g, sp.b, 0.88)
+		end
+		if GameTooltip then GameTooltip:Hide() end
+	end)
+	vc:SetActive(true)
+	if vc.SetBackdropBorderColor and C.gold then vc:SetBackdropBorderColor(C.gold[1], C.gold[2], C.gold[3], 0.9) end
+	vc:Hide()
+	self.viewChartBtn = vc
+	-- v1.1.0: the compact profit box sits top-right (widest 165px, left edge 440 - 165 = 275);
+	-- keep the title and its star left of x ~265 so long recipe names never run into it.
+	self.detTitle:SetWidth(168)
+
 	self.detSub = detail:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
 	self.detSub:SetPoint("TOPLEFT", self.detTitle, "BOTTOMLEFT", 0, -3)
+	self.detSub:SetWidth(196) -- v1.1.0: stays left of the top-right profit box
+	self.detSub:SetJustifyH("LEFT")
+	if self.detSub.SetWordWrap then self.detSub:SetWordWrap(false) end
 	self.detSub:SetTextColor(unpack(C.textMuted))
 
-	self.detStats1 = detail:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-	self.detStats1:SetPoint("TOPLEFT", 12, -54)
-	self.detStats1:SetWidth(430)
-	self.detStats1:SetJustifyH("LEFT")
+	-- v1.1.0 polish: one clean action row [-] [qty] [+] [Queue] [Craft] between the profit banner and KPI strip
+	local qBar = CreateFrame("Frame", nil, detail)
+	qBar:SetPoint("TOPLEFT", detail, "TOPLEFT", 14, -84)
+	qBar:SetSize(426, 22)
+	if qBar.SetFrameLevel then qBar:SetFrameLevel(detail:GetFrameLevel() + 5) end
+	self.queueBar = qBar
 
-	self.detStats2 = detail:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-	self.detStats2:SetPoint("TOPLEFT", 12, -74)
-	self.detStats2:SetWidth(430)
-	self.detStats2:SetJustifyH("LEFT")
+	local function SmallBtn(label, w, onClick)
+		local b = T.CreatePill(qBar, label, 22, onClick)
+		b:SetWidth(w)
+		return b
+	end
+	local qMinus = SmallBtn("-", 22, function()
+		CT:SetQueueQtyInput((CT:GetQueueQtyInput() or 1) - 1)
+	end)
+	qMinus:SetPoint("LEFT", qBar, "LEFT", 0, 0)
+	self.queueMinus = qMinus
 
-	self.detStats3 = detail:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-	self.detStats3:SetPoint("TOPLEFT", 12, -94)
-	self.detStats3:SetWidth(430)
-	self.detStats3:SetJustifyH("LEFT")
+	local qBox = CreateFrame("EditBox", nil, qBar)
+	qBox:SetSize(40, 20)
+	qBox:SetPoint("LEFT", qMinus, "RIGHT", 3, 0)
+	qBox:SetAutoFocus(false)
+	if qBox.SetNumeric then qBox:SetNumeric(true) end
+	if qBox.SetMaxLetters then qBox:SetMaxLetters(4) end
+	qBox:SetJustifyH("CENTER")
+	if qBox.SetFontObject and GameFontHighlightSmall then qBox:SetFontObject(GameFontHighlightSmall) end
+	local qbg = qBox:CreateTexture(nil, "BACKGROUND")
+	qbg:SetAllPoints(qBox)
+	qbg:SetColorTexture(0.05, 0.04, 0.03, 0.92)
+	local qline = qBox:CreateTexture(nil, "BORDER")
+	qline:SetHeight(1)
+	qline:SetPoint("BOTTOMLEFT", qBox, "BOTTOMLEFT", 2, 0)
+	qline:SetPoint("BOTTOMRIGHT", qBox, "BOTTOMRIGHT", -2, 0)
+	qline:SetColorTexture(0.79, 0.64, 0.42, 0.7)
+	qBox:SetText("1")
+	qBox:SetScript("OnEnterPressed", function(self) CT:SetQueueQtyInput(tonumber(self:GetText()) or 1); self:ClearFocus() end)
+	qBox:SetScript("OnEditFocusLost", function(self) CT:SetQueueQtyInput(tonumber(self:GetText()) or 1) end)
+	qBox:SetScript("OnEscapePressed", function(self) self:SetText(tostring(CT.queueQty or 1)); self:ClearFocus() end)
+	self.queueQtyBox = qBox
+	self.queueQty = 1
 
-	self.detStats4 = detail:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-	self.detStats4:SetPoint("TOPLEFT", 12, -116)
-	self.detStats4:SetWidth(430)
-	self.detStats4:SetJustifyH("LEFT")
-	self.detStats4:SetTextColor(unpack(C.textMuted))
+	local qPlus = SmallBtn("+", 22, function()
+		CT:SetQueueQtyInput((CT:GetQueueQtyInput() or 1) + 1)
+	end)
+	qPlus:SetPoint("LEFT", qBox, "RIGHT", 3, 0)
+	self.queuePlus = qPlus
+
+	local qAdd = SmallBtn("Queue", 64, function()
+		local it = CT.selected
+		if it and NS.CraftQueue and NS.CraftQueue.Add then
+			NS.CraftQueue:Add(it, CT:GetQueueQtyInput() or 1)
+			CT:UpdateQueueBadge()
+		end
+	end)
+	qAdd:SetPoint("LEFT", qPlus, "RIGHT", 6, 0)
+	if qAdd.SetBackdropBorderColor and C.gold then qAdd:SetBackdropBorderColor(C.gold[1], C.gold[2], C.gold[3], 0.95) end
+	qAdd:SetActive(true)
+	qAdd:SetScript("OnEnter", function(self)
+		if not GameTooltip then return end
+		GameTooltip:SetOwner(self, "ANCHOR_TOP")
+		GameTooltip:SetText("Queue", 0.95, 0.79, 0.37)
+		GameTooltip:AddLine("Add this many crafts of the selected recipe to your Craft Queue.", 0.8, 0.75, 0.65, true)
+		GameTooltip:Show()
+	end)
+	qAdd:SetScript("OnLeave", function(self) self:SetActive(true); if GameTooltip then GameTooltip:Hide() end end)
+	self.queueAddBtn = qAdd
+
+	-- v1.1.0 polish: Quick Add instantly queues +1 regardless of the qty box
+	local qQuick = SmallBtn("Quick Add", 76, function()
+		local it = CT.selected
+		if it and NS.CraftQueue and NS.CraftQueue.Add then
+			NS.CraftQueue:Add(it, 1)
+			CT:UpdateQueueBadge()
+		end
+	end)
+	qQuick:SetPoint("LEFT", qAdd, "RIGHT", 4, 0)
+	qQuick:SetScript("OnEnter", function(self)
+		if not GameTooltip then return end
+		GameTooltip:SetOwner(self, "ANCHOR_TOP")
+		GameTooltip:SetText("Quick Add", 0.95, 0.79, 0.37)
+		GameTooltip:AddLine("Add 1 craft of the selected recipe to your Craft Queue.", 0.8, 0.75, 0.65, true)
+		GameTooltip:Show()
+	end)
+	qQuick:SetScript("OnLeave", function(self) self:SetActive(self.active); if GameTooltip then GameTooltip:Hide() end end)
+	self.queueQuickBtn = qQuick
+
+	local qCraft = SmallBtn("Craft", 64, function()
+		local it = CT.selected
+		if it and NS.CraftQueue and NS.CraftQueue.CraftSelected then
+			NS.CraftQueue:CraftSelected(it, CT:GetQueueQtyInput() or 1)
+		end
+	end)
+	qCraft:SetPoint("LEFT", qQuick, "RIGHT", 4, 0)
+	qCraft:SetScript("OnEnter", function(self)
+		if not GameTooltip then return end
+		local it = CT.selected
+		GameTooltip:SetOwner(self, "ANCHOR_TOP")
+		GameTooltip:SetText("Craft", 0.95, 0.79, 0.37)
+		local ok, why = false, nil
+		if it and NS.CraftQueue and NS.CraftQueue.CanCraftSelected then ok, why = NS.CraftQueue:CanCraftSelected(it) end
+		if ok then
+			GameTooltip:AddLine("Craft this many of the selected recipe now (" .. tostring(why) .. " craftable with mats on hand).", 0.8, 0.75, 0.65, true)
+		else
+			GameTooltip:AddLine(why or "Open the profession window to craft this recipe.", 1, 0.55, 0.45, true)
+		end
+		GameTooltip:Show()
+	end)
+	qCraft:SetScript("OnLeave", function() if GameTooltip then GameTooltip:Hide() end end)
+	self.queueCraftBtn = qCraft
+
+	local qInfo = qBar:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+	qInfo:SetPoint("LEFT", qCraft, "RIGHT", 10, 0)
+	qInfo:SetPoint("RIGHT", qBar, "RIGHT", 0, 0)
+	qInfo:SetJustifyH("RIGHT")
+	if qInfo.SetWordWrap then qInfo:SetWordWrap(false) end
+	qInfo:SetText("")
+	self.queueInfo = qInfo
+	qBar:Hide()
+
+	-- v1.1.0 revamp: hero Profit banner + KPI strip (Market Grid KPI look) in the left detail column
+	-- (x 14 .. 440; the reagents box starts at 452). Detail panel is 150px tall.
+	local LEFT_X, LEFT_R = 14, 440
+	local PROFIT_BOX_W = 160 -- v1.1.0: compact box (amount + % pill); 105 when the % pill is off
+	local banner = CreateFrame("Button", nil, detail)
+	-- v1.1.0: compact profit box in the top-right corner of the left detail column (where View Chart was)
+	banner:SetPoint("TOPRIGHT", detail, "TOPLEFT", LEFT_R, -12)
+	banner:SetSize(PROFIT_BOX_W, 30)
+	banner:EnableMouse(true)
+	local bbg = banner:CreateTexture(nil, "BACKGROUND")
+	bbg:SetAllPoints(banner)
+	bbg:SetColorTexture(0.10, 0.09, 0.07, 0.55)
+	banner.bg = bbg
+	banner.edges = {}
+	for i, e in ipairs({ "TOP", "BOTTOM", "LEFT", "RIGHT" }) do
+		local t = banner:CreateTexture(nil, "BORDER")
+		if e == "TOP" or e == "BOTTOM" then
+			t:SetHeight(1)
+			t:SetPoint(e .. "LEFT", banner, e .. "LEFT", 0, 0)
+			t:SetPoint(e .. "RIGHT", banner, e .. "RIGHT", 0, 0)
+		else
+			t:SetWidth(1)
+			t:SetPoint("TOP" .. e, banner, "TOP" .. e, 0, 0)
+			t:SetPoint("BOTTOM" .. e, banner, "BOTTOM" .. e, 0, 0)
+		end
+		t:SetColorTexture(0.79, 0.64, 0.42, 0.35)
+		banner.edges[i] = t
+	end
+	local accent = banner:CreateTexture(nil, "ARTWORK")
+	accent:SetWidth(3)
+	accent:SetPoint("TOPLEFT", banner, "TOPLEFT", 0, 0)
+	accent:SetPoint("BOTTOMLEFT", banner, "BOTTOMLEFT", 0, 0)
+	accent:SetColorTexture(0.79, 0.64, 0.42, 0.8)
+	banner.accent = accent
+
+	local plbl = banner:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+	plbl:SetPoint("LEFT", banner, "LEFT", 9, 0)
+	plbl:SetTextColor(unpack(C.textMuted or C.bronze))
+	plbl:SetText("")
+	plbl:Hide()
+	banner.label = plbl
+	local pval = banner:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+	pval:SetPoint("LEFT", plbl, "RIGHT", 8, 0)
+	pval:SetJustifyH("RIGHT")
+	banner.value = pval
+
+	local perDay = banner:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+	perDay:SetPoint("RIGHT", banner, "RIGHT", -12, 0)
+	perDay:SetJustifyH("RIGHT")
+	banner.perDay = perDay
+
+	local pill = CreateFrame("Frame", nil, banner)
+	pill:SetHeight(20)
+	pill:SetWidth(58)
+	local pillBg = pill:CreateTexture(nil, "BACKGROUND")
+	pillBg:SetAllPoints(pill)
+	pillBg:SetColorTexture(0.31, 0.82, 0.55, 0.14)
+	pill.bg = pillBg
+	local pillTxt = pill:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+	pillTxt:SetPoint("CENTER", pill, "CENTER", 0, 0)
+	pill.text = pillTxt
+	banner.pill = pill
+	pval:SetPoint("RIGHT", pill, "LEFT", -8, 0)
+
+	banner:SetScript("OnEnter", function(self)
+		local it = CT.selected
+		if not it or not GameTooltip then return end
+		GameTooltip:SetOwner(self, "ANCHOR_TOP")
+		GameTooltip:SetText("Profit", 0.953, 0.788, 0.373)
+		if it.vendorNet then
+			GameTooltip:AddLine("Vendor net: reagents at the cheaper of AH or vendor" .. (it.soldToVendor and "; sold to vendor (beats AH after the 5% cut)" or "") .. ".", 0.92, 0.89, 0.82, true)
+			GameTooltip:AddLine("Profit = sell price" .. (it.soldToVendor and "" or " x 0.95") .. " - reagents", 0.6, 0.55, 0.45, true)
+		else
+			GameTooltip:AddLine("Profit = sell price x 0.95 (after the 5% AH cut) - AH cost of reagents.", 0.92, 0.89, 0.82, true)
+		end
+		GameTooltip:AddLine("Margin = profit / mats cost.", 0.6, 0.55, 0.45, true)
+		if CT.profitBanner and CT.profitBanner.cooldownPerDay then
+			GameTooltip:AddDoubleLine("Profit / day:", NS.FormatMoney(CT.profitBanner.cooldownPerDay), 0.8, 0.75, 0.65, 1, 1, 1)
+		end
+		GameTooltip:Show()
+	end)
+	banner:SetScript("OnLeave", function() if GameTooltip then GameTooltip:Hide() end end)
+	banner:SetScript("OnClick", function() CT:ClearSelection() end)
+	self.profitBanner = banner
+
+	-- KPI strip: MATS COST | SELL (NET) | SOLD / DAY | LISTED
+	local strip = CreateFrame("Frame", nil, detail)
+	strip:SetPoint("TOPLEFT", detail, "TOPLEFT", LEFT_X, -110)
+	strip:SetSize(LEFT_R - LEFT_X, 34)
+	self.kpiStrip = strip
+	self.kpiCells = {}
+	local gap = 4
+	local usable = (LEFT_R - LEFT_X) - gap * 3
+	local KPI_FRAC = { 0.24, 0.24, 0.34, 0.18 }
+	local KPI_LABELS = { "MATS COST", "SELL (NET)", "SOLD / DAY", "LISTED" }
+	for i = 1, 4 do
+		local cell = CreateFrame("Frame", nil, strip)
+		local cellW = usable * KPI_FRAC[i]
+		local cellX = 0
+		for j = 1, i - 1 do cellX = cellX + usable * KPI_FRAC[j] + gap end
+		cell:SetSize(cellW, 34)
+		cell:SetPoint("TOPLEFT", strip, "TOPLEFT", cellX, 0)
+		cell:EnableMouse(true)
+		local bg = cell:CreateTexture(nil, "BACKGROUND")
+		bg:SetAllPoints(cell)
+		if C.panel2 then bg:SetColorTexture(C.panel2[1], C.panel2[2], C.panel2[3], 0.85)
+		else bg:SetColorTexture(0.10, 0.09, 0.07, 0.85) end
+		local bar = cell:CreateTexture(nil, "BORDER")
+		bar:SetWidth(2)
+		bar:SetPoint("TOPLEFT", 0, 0)
+		bar:SetPoint("BOTTOMLEFT", 0, 0)
+		bar:SetColorTexture(C.bronze[1], C.bronze[2], C.bronze[3], 0.35)
+		local lbl = cell:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+		lbl:SetPoint("TOPLEFT", 8, -3)
+		lbl:SetPoint("RIGHT", -4, 0)
+		lbl:SetJustifyH("LEFT")
+		lbl:SetWordWrap(false)
+		lbl:SetTextColor(unpack(C.textMuted or C.bronze))
+		lbl:SetText(KPI_LABELS[i])
+		cell.label = lbl
+		local val = cell:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+		val:SetPoint("BOTTOMLEFT", 8, 4)
+		val:SetPoint("RIGHT", -4, 0)
+		val:SetJustifyH("LEFT")
+		val:SetWordWrap(false)
+		val:SetTextColor(unpack(C.text))
+		cell.value = val
+		cell:SetScript("OnEnter", function(self)
+			if not (self.tipLines and GameTooltip) then return end
+			GameTooltip:SetOwner(self, "ANCHOR_TOP")
+			GameTooltip:SetText(self.tipTitle or "", 0.95, 0.79, 0.37)
+			for _, line in ipairs(self.tipLines) do GameTooltip:AddLine(line, 0.92, 0.89, 0.82) end
+			GameTooltip:Show()
+		end)
+		cell:SetScript("OnLeave", function() if GameTooltip then GameTooltip:Hide() end end)
+		self.kpiCells[i] = cell
+	end
 
 	-- Reagents box (right side of the detail pane). Each reagent: hover = item tooltip, Shift-click = link.
 	local matsBox = T.CreateFrame("Frame", nil, detail)
@@ -490,12 +839,25 @@ function CT:Create(parent)
 		mb.sub:SetPoint("RIGHT", -4, 0)
 		mb.sub:SetJustifyH("LEFT")
 		mb.sub:SetWordWrap(false)
+		mb.hl = mb:CreateTexture(nil, "HIGHLIGHT")
+		mb.hl:SetAllPoints(mb)
+		mb.hl:SetColorTexture(0.95, 0.79, 0.37, 0.10)
 		mb:SetScript("OnEnter", function(self)
-			if self.mat then ShowItemTooltip(self, self.mat.id) end
+			if self.mat then
+				ShowItemTooltip(self, self.mat.id)
+				if GameTooltip and GameTooltip.AddLine then
+					GameTooltip:AddLine("|cff978a73Click to view price chart|r", 1, 1, 1, true)
+					GameTooltip:Show()
+				end
+			end
 		end)
 		mb:SetScript("OnLeave", function() if GameTooltip then GameTooltip:Hide() end end)
 		mb:SetScript("OnClick", function(self, button)
-			if self.mat then ShiftClickLink(self.mat.id, nil, button, self.mat.name) end
+			if not self.mat then return end
+			if NS.HandleShiftClick(self.mat.id, self.mat.name, button) then return end
+			-- v1.1.0: plain click jumps to this reagent's price chart in Market Grid
+			if button == "RightButton" then return end
+			if NS.UI and NS.UI.OpenItemInMarket then NS.UI:OpenItemInMarket(self.mat.id) end
 		end)
 		if mb.RegisterForClicks then mb:RegisterForClicks("LeftButtonUp", "RightButtonUp") end
 		mb:Hide()
@@ -524,19 +886,101 @@ function CT:Create(parent)
 	hdrLine:SetColorTexture(unpack(C.lineMed))
 	self.hdr = hdr
 
+	-- Gold vertical insertion indicator shown while dragging a column header
+	local colBar = hdr:CreateTexture(nil, "OVERLAY")
+	colBar:SetWidth(2)
+	colBar:SetPoint("TOP", hdr, "TOP", 0, -2)
+	colBar:SetPoint("BOTTOM", hdr, "BOTTOM", 0, 2)
+	colBar:SetColorTexture(0.95, 0.79, 0.37, 0.95)
+	colBar:Hide()
+	self.colInsertBar = colBar
+
+	local function CursorX()
+		if type(GetCursorPosition) ~= "function" then return nil end
+		local ok, x = pcall(GetCursorPosition)
+		if not ok or type(x) ~= "number" then return nil end
+		local s = (hdr.GetEffectiveScale and hdr:GetEffectiveScale()) or 1
+		if not s or s == 0 then s = 1 end
+		return x / s
+	end
+
+	local colDriver = CreateFrame("Frame", nil, hdr)
+	colDriver:Hide()
+	colDriver:SetScript("OnUpdate", function()
+		local d = CT.colDrag
+		if not d then colDriver:Hide(); return end
+		if type(IsMouseButtonDown) == "function" then
+			local ok, down = pcall(IsMouseButtonDown, "LeftButton")
+			if ok and down == false then CT:EndColumnDrag(); return end
+		end
+		local cx = CursorX()
+		if not cx then return end
+		if not d.active and d.startX and abs(cx - d.startX) >= 6 then
+			d.active = true
+			if d.hb and d.hb.SetAlpha then d.hb:SetAlpha(0.65) end
+		end
+		if d.active then
+			local slot, barX = CT:ColumnSlotAtCursor(cx)
+			d.slot = slot
+			if barX and CT.colInsertBar then
+				CT.colInsertBar:ClearAllPoints()
+				CT.colInsertBar:SetPoint("TOPLEFT", hdr, "TOPLEFT", barX, -2)
+				CT.colInsertBar:SetPoint("BOTTOMLEFT", hdr, "BOTTOMLEFT", barX, 2)
+				CT.colInsertBar:Show()
+			end
+		end
+	end)
+	self.colDragDriver = colDriver
+
 	self.colHeaders = {}
+	self.colHeadersByKey = {}
 	for i, col in ipairs(COLS) do
 		local hb = CreateFrame("Button", nil, hdr)
 		hb:SetHeight(26)
 		hb.col = col
 		local fs = hb:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
 		fs:SetPoint("LEFT", col.key == "recipe" and 26 or 6, 0)
-		fs:SetPoint("RIGHT", -6, 0)
+		fs:SetPoint("RIGHT", -8, 0)
 		fs:SetJustifyH(col.align)
 		fs:SetTextColor(unpack(C.bronze))
 		fs:SetText(col.label)
 		hb.text = fs
+
+		-- Right-edge divider + drag grip to resize this column
+		local grip = CreateFrame("Button", nil, hb)
+		grip:SetWidth(7)
+		grip:SetPoint("TOPRIGHT", hb, "TOPRIGHT", 3, 0)
+		grip:SetPoint("BOTTOMRIGHT", hb, "BOTTOMRIGHT", 3, 0)
+		if grip.SetFrameLevel then grip:SetFrameLevel((hb:GetFrameLevel() or 1) + 4) end
+		local divTex = grip:CreateTexture(nil, "ARTWORK")
+		divTex:SetWidth(1)
+		divTex:SetPoint("TOP", grip, "TOP", 0, -5)
+		divTex:SetPoint("BOTTOM", grip, "BOTTOM", 0, 5)
+		divTex:SetColorTexture(0.79, 0.64, 0.42, 0.28)
+		grip.divTex = divTex
+		grip:SetScript("OnEnter", function() divTex:SetColorTexture(0.95, 0.79, 0.37, 0.90) end)
+		grip:SetScript("OnLeave", function() divTex:SetColorTexture(0.79, 0.64, 0.42, 0.28) end)
+		grip:SetScript("OnMouseDown", function(self, btn)
+			if btn and btn ~= "LeftButton" then return end
+			self.resizing = true
+			self.startX = CursorX() or 0
+			self.startW = CT:GetColumnWidth(col.key)
+			self:SetScript("OnUpdate", function(g)
+				if not g.resizing then g:SetScript("OnUpdate", nil); return end
+				local cx = CursorX()
+				if cx then
+					CT:SetColumnWidth(col.key, g.startW + (cx - g.startX))
+				end
+			end)
+		end)
+		grip:SetScript("OnMouseUp", function(self)
+			self.resizing = false
+			self:SetScript("OnUpdate", nil)
+		end)
+		hb.resizeGrip = grip
+
 		hb:SetScript("OnEnter", function(self)
+			if CT.colDrag and CT.colDrag.active then return end
 			if self.col.sort then self.text:SetTextColor(unpack(C.gold)) end
 			ShowHeaderTip(self)
 		end)
@@ -547,9 +991,21 @@ function CT:Create(parent)
 		hb:SetScript("OnHide", function(self)
 			if GameTooltip and GameTooltip.IsOwned and GameTooltip:IsOwned(self) then GameTooltip:Hide() end
 		end)
+		hb:SetScript("OnMouseDown", function(self, btn)
+			if btn and btn ~= "LeftButton" then return end
+			CT.colDrag = { hb = self, key = col.key, startX = CursorX(), active = false }
+			if CT.colDragDriver then CT.colDragDriver:Show() end
+		end)
+		hb:SetScript("OnMouseUp", function()
+			if CT.colDrag then CT:EndColumnDrag() end
+		end)
 
 		if col.sort then
 			hb:SetScript("OnClick", function()
+				if CT.suppressNextHeaderClick then
+					CT.suppressNextHeaderClick = false
+					return
+				end
 				local sk = col.sort
 				if NS.db.craftSortKey == sk then
 					NS.db.craftSortAsc = not NS.db.craftSortAsc
@@ -557,19 +1013,25 @@ function CT:Create(parent)
 					NS.db.craftSortKey = sk
 					NS.db.craftSortAsc = (sk == "name" or sk == "prof" or sk == "cdDays")
 				end
+				-- v1.1.0: "Sort by profit" stays checked only while sorting by profit, highest first
+				CT:GetCraftFilters().sortByProfit = (NS.db.craftSortKey == "profit" and not NS.db.craftSortAsc) or false
 				CT:Refresh()
 			end)
 		end
 		self.colHeaders[i] = hb
+		self.colHeadersByKey[col.key] = hb
 	end
 
 	local listArea = CreateFrame("Frame", nil, gridBox)
-	listArea:SetPoint("TOPLEFT", hdr, "BOTTOMLEFT", 0, 0)
-	listArea:SetPoint("BOTTOMRIGHT", gridBox, "BOTTOMRIGHT", -18, 1)
+	-- v1.1.0: inner padding so rows/stars never sit tight against the list box border
+	listArea:SetPoint("TOPLEFT", hdr, "BOTTOMLEFT", 3, -2)
+	listArea:SetPoint("BOTTOMRIGHT", gridBox, "BOTTOMRIGHT", -18, 6)
 	listArea:EnableMouseWheel(true)
 	listArea:EnableMouse(true)
 	listArea:SetScript("OnMouseUp", function() CT:ClearSelection() end)
 	self.listArea = listArea
+	if listArea.SetClipsChildren then listArea:SetClipsChildren(true) end -- keep rows from drawing past the list edge
+	if gridBox.SetClipsChildren then gridBox:SetClipsChildren(true) end -- keep rows from drawing past the list edge
 
 	local slider = CreateFrame("Slider", "UmbralMarketCraftsSlider", gridBox, "UIPanelScrollBarTemplate")
 	slider:SetPoint("TOPRIGHT", -2, -44)
@@ -738,27 +1200,130 @@ function CT:BuildProfPills()
 	if NS.db.craftProf ~= "all" and not counts[NS.db.craftProf] then NS.db.craftProf = "all" end
 end
 
+function CT:GetColumnOrder()
+	local raw = NS.db and NS.db.craftsColOrder
+	local order = NS.NormalizeCraftsColOrder and NS.NormalizeCraftsColOrder(raw) or nil
+	if not order then
+		order = {}
+		for i, c in ipairs(COLS) do order[i] = c.key end
+	end
+	if NS.db then NS.db.craftsColOrder = order end
+	return order
+end
+
+function CT:GetColumnWidth(key)
+	local def = COL_BY_KEY[key]
+	local fallback = (def and def.w) or 90
+	local saved = NS.db and NS.db.craftsColWidths and tonumber(NS.db.craftsColWidths[key])
+	local w = saved or fallback
+	if def then w = max(def.minW or 48, min(def.maxW or 420, w)) end
+	return floor(w + 0.5)
+end
+
+function CT:SetColumnWidth(key, width)
+	local def = COL_BY_KEY[key]
+	if not def then return false end
+	local w = floor(max(def.minW or 48, min(def.maxW or 420, tonumber(width) or def.w)) + 0.5)
+	if NS.db then
+		if type(NS.db.craftsColWidths) ~= "table" then NS.db.craftsColWidths = {} end
+		NS.db.craftsColWidths[key] = w
+	end
+	self:LayoutColumns()
+	if self.RenderVisibleRows then self:RenderVisibleRows() end
+	return true
+end
+
+function CT:MoveColumnToSlot(key, slot)
+	local order = self:GetColumnOrder()
+	local from
+	for i, k in ipairs(order) do if k == key then from = i; break end end
+	if not from or not slot then return false end
+	local to = slot
+	if from < slot then to = slot - 1 end
+	to = max(1, min(#order, to))
+	if to == from then return false end
+	table.remove(order, from)
+	table.insert(order, to, key)
+	if NS.db then NS.db.craftsColOrder = order end
+	self:LayoutColumns()
+	if self.RenderVisibleRows then self:RenderVisibleRows() end
+	return true
+end
+
+function CT:ColumnSlotAtCursor(cx)
+	local left = self.hdr and self.hdr.GetLeft and self.hdr:GetLeft()
+	if not (cx and left and self.orderedColX) then return nil, nil end
+	local relX = cx - left
+	for i, info in ipairs(self.orderedColX) do
+		if relX < info.x + info.w * 0.5 then
+			return i, info.x
+		end
+	end
+	local last = self.orderedColX[#self.orderedColX]
+	return #self.orderedColX + 1, last and (last.x + last.w - 2) or 0
+end
+
+function CT:EndColumnDrag()
+	local d = self.colDrag
+	self.colDrag = nil
+	if self.colDragDriver then self.colDragDriver:Hide() end
+	if self.colInsertBar then self.colInsertBar:Hide() end
+	if not d then return end
+	if d.hb and d.hb.SetAlpha then d.hb:SetAlpha(1) end
+	if d.active and d.slot then
+		self.suppressNextHeaderClick = true
+		self:MoveColumnToSlot(d.key, d.slot)
+	end
+end
+
 function CT:LayoutColumns()
+	if not self.hdr or not self.colHeaders then return end
 	local totalW = self.hdr:GetWidth()
 	if not totalW or totalW < 300 then return end
+	local order = self:GetColumnOrder()
+	local hasCustomW = NS.db and type(NS.db.craftsColWidths) == "table" and next(NS.db.craftsColWidths) ~= nil
 	local fixed = 0
-	for i = 2, #COLS do fixed = fixed + COLS[i].w end
-	-- Narrow windows: shrink the fixed columns proportionally (never below 82%) so the recipe column keeps room.
+	for _, key in ipairs(order) do
+		if key ~= "recipe" then fixed = fixed + self:GetColumnWidth(key) end
+	end
 	local scale = 1
 	local RECIPE_MIN = 170
-	if totalW - fixed < RECIPE_MIN then
-		scale = max(0.82, (totalW - RECIPE_MIN) / fixed)
+	if not hasCustomW and totalW - fixed < RECIPE_MIN then
+		scale = max(0.82, (totalW - RECIPE_MIN) / max(1, fixed))
 	end
-	local widths = { max(120, totalW - fixed * scale) }
-	for i = 2, #COLS do widths[i] = floor(COLS[i].w * scale + 0.5) end
+	local widthsByKey = {}
+	for _, key in ipairs(order) do
+		if key == "recipe" then
+			if hasCustomW and NS.db.craftsColWidths.recipe then
+				widthsByKey[key] = self:GetColumnWidth(key)
+			else
+				widthsByKey[key] = max(120, floor(totalW - fixed * scale + 0.5))
+			end
+		else
+			widthsByKey[key] = floor(self:GetColumnWidth(key) * scale + 0.5)
+		end
+	end
 	local x = 0
 	self.colX = {}
-	for i, hb in ipairs(self.colHeaders) do
-		hb:ClearAllPoints()
-		hb:SetPoint("TOPLEFT", x, 0)
-		hb:SetWidth(widths[i])
-		self.colX[i] = { x = x, w = widths[i] }
-		x = x + widths[i]
+	self.colXByKey = {}
+	self.orderedColX = {}
+	local widths = {}
+	for oi, key in ipairs(order) do
+		local w = widthsByKey[key] or 80
+		local hb = self.colHeadersByKey and self.colHeadersByKey[key]
+		if hb then
+			hb:ClearAllPoints()
+			hb:SetPoint("TOPLEFT", x, 0)
+			hb:SetWidth(w)
+		end
+		local info = { x = x, w = w, key = key }
+		self.colXByKey[key] = info
+		self.orderedColX[oi] = info
+		x = x + w
+	end
+	for i, col in ipairs(COLS) do
+		self.colX[i] = self.colXByKey[col.key]
+		widths[i] = self.colX[i] and self.colX[i].w or col.w
 	end
 	self.colWidths = widths
 end
@@ -817,6 +1382,9 @@ function CT:Refresh(keepScroll)
 	local q = self.searchText or ""
 	local cds, crafts = {}, {}
 	local all = self:GetAllRows()
+	-- v1.1.0: Filters dropdown (Vendor net re-prices rows, Profitable only / Hide < 1 sold/day filter them)
+	local cf = self:GetCraftFilters()
+	self:ApplyVendorNet(all, cf.vendorNet == true)
 	local knownSel = self:GetKnownMode()
 	local showKnown, showNotKnown = knownSel ~= "not_known", knownSel ~= "known"
 	local knownMode = knownSel ~= nil
@@ -831,7 +1399,10 @@ function CT:Refresh(keepScroll)
 			local k = NS.IsCraftKnown and NS.IsCraftKnown(r)
 			if showKnown then okKnown = (k == true) else okKnown = (k == false) end
 		end
-		if okProf and okQ and okKnown then
+		local okFilter = true
+		if cf.profitableOnly and not (type(r.profit) == "number" and r.profit > 0) then okFilter = false end
+		if cf.hideLowSold and (r.spd or 0) < 1 then okFilter = false end
+		if okProf and okQ and okKnown and okFilter then
 			if r.isCD then
 				if kind ~= "crafts" then cds[#cds + 1] = r end
 			else
@@ -890,6 +1461,7 @@ function CT:Refresh(keepScroll)
 	self.cdCount, self.craftCount = #cds, #crafts
 	self.countLbl:SetText(string.format("%d recipes", #cds + #crafts))
 	self:UpdateKnownButtons()
+	self:UpdateFiltersButton()
 
 	if #cds + #crafts == 0 then
 		if knownMode and showKnown and prof ~= "all" and NS.ProfHasKnownRecipes and not NS.ProfHasKnownRecipes(prof)
@@ -1109,6 +1681,8 @@ function CT:AcquireRow(i)
 		if GameTooltip then GameTooltip:Hide() end
 		CT:ApplyRowBg(self)
 	end)
+	row:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+	-- v1.1.0 revamp: double-click no longer jumps to the chart; use the View Chart button.
 	row:SetScript("OnClick", function(self, button)
 		if not self.data then return end
 		if NS.HandleShiftClick(self.data.id, self.data.prodName or self.data.name, button) then return end
@@ -1167,23 +1741,43 @@ function CT:ApplyRowBg(row)
 end
 
 function CT:PlaceCells(row)
-	local cx = self.colX
-	if not cx then return end
-	local map = { nil, row.profTxt, row.cdTxt, row.matsTxt, row.sellTxt, row.profitTxt, row.marginTxt, row.ppdTxt, row.spdTxt }
-	for i = 2, #COLS do
-		local fs = map[i]
-		fs:ClearAllPoints()
-		local c = cx[i]
-		if COLS[i].align == "RIGHT" then
-			fs:SetPoint("RIGHT", row, "LEFT", c.x + c.w - 6, 0)
-		elseif COLS[i].align == "CENTER" then
-			fs:SetPoint("CENTER", row, "LEFT", c.x + c.w / 2, 0)
-		else
-			fs:SetPoint("LEFT", row, "LEFT", c.x + 6, 0)
+	local byKey = self.colXByKey
+	if not byKey then return end
+	local rc = byKey.recipe
+	if rc then
+		if row.star then
+			row.star:ClearAllPoints()
+			row.star:SetPoint("LEFT", row, "LEFT", rc.x + 4, 0)
 		end
-		fs:SetWidth(c.w - 12)
+		if row.icon then
+			row.icon:ClearAllPoints()
+			row.icon:SetPoint("LEFT", row, "LEFT", rc.x + 26, 0)
+		end
+		if row.nameTxt then
+			row.nameTxt:ClearAllPoints()
+			row.nameTxt:SetPoint("LEFT", row, "LEFT", rc.x + 55, 0)
+			row.nameTxt:SetWidth(max(40, rc.w - 61))
+		end
 	end
-	row.nameTxt:SetWidth(max(40, cx[1].w - 26 - 22 - 7 - 6))
+	local map = {
+		prof = row.profTxt, cd = row.cdTxt, mats = row.matsTxt, sell = row.sellTxt,
+		profit = row.profitTxt, margin = row.marginTxt, ppd = row.ppdTxt, spd = row.spdTxt,
+	}
+	for _, col in ipairs(COLS) do
+		local fs = map[col.key]
+		local c = byKey[col.key]
+		if fs and c then
+			fs:ClearAllPoints()
+			if col.align == "RIGHT" then
+				fs:SetPoint("RIGHT", row, "LEFT", c.x + c.w - 6, 0)
+			elseif col.align == "CENTER" then
+				fs:SetPoint("CENTER", row, "LEFT", c.x + c.w / 2, 0)
+			else
+				fs:SetPoint("LEFT", row, "LEFT", c.x + 6, 0)
+			end
+			fs:SetWidth(max(20, c.w - 12))
+		end
+	end
 end
 
 function CT:RenderVisibleRows()
@@ -1194,7 +1788,8 @@ function CT:RenderVisibleRows()
 	-- total content height -> scroll range in pixels
 	local totalH = 0
 	for _, d in ipairs(disp) do totalH = totalH + EntryHeight(d) end
-	local maxOff = max(0, totalH - listH)
+	local maxOff = max(0, totalH + BOTTOM_SCROLL_PAD - listH)
+	if totalH <= listH then maxOff = 0 end
 	self.slider:SetMinMaxValues(0, maxOff)
 	if (self.scrollOffset or 0) > maxOff then self.scrollOffset = maxOff end
 	local off = self.scrollOffset or 0
@@ -1210,7 +1805,7 @@ function CT:RenderVisibleRows()
 
 	local ri, hi = 0, 0
 	local stripe = idx
-	while idx <= #disp and cursor < listH do
+	while idx <= #disp and cursor < listH - 0.5 do
 		local d = disp[idx]
 		local h = EntryHeight(d)
 		if d.header then
@@ -1301,7 +1896,8 @@ function CT:ScrollToRecipe(recipe)
 	local listH = self.listArea:GetHeight() or 300
 	local totalH = 0
 	for _, d in ipairs(self.display or {}) do totalH = totalH + EntryHeight(d) end
-	local hi = max(0, totalH - listH)
+	local hi = max(0, totalH + BOTTOM_SCROLL_PAD - listH)
+	if totalH <= listH then hi = 0 end
 	local off = max(0, min(hi, target - HDR_H * 2))
 	self.scrollOffset = off
 	self.slider:SetValue(off)
@@ -1320,6 +1916,10 @@ function CT:OpenRecipe(recipe, jump)
 			self.searchText = ""
 			if self.searchBox and (self.searchBox:GetText() or "") ~= "" then self.searchBox:SetText("") end
 			self.searchText = ""
+			-- v1.1.0: filters must not hide the recipe we are jumping to
+			if NS.db then NS.db.craftsKnownMode = false end
+			local cf = self.GetCraftFilters and self:GetCraftFilters()
+			if cf then cf.profitableOnly = false; cf.hideLowSold = false end
 		end
 		self.selected = recipe
 		self.userCleared = false
@@ -1329,6 +1929,49 @@ function CT:OpenRecipe(recipe, jump)
 	if recipe and jump and self.frame then
 		self:ScrollToRecipe(recipe)
 	end
+end
+
+function CT:GetQueueQtyInput()
+	local n = self.queueQtyBox and tonumber(self.queueQtyBox:GetText()) or self.queueQty
+	n = floor(tonumber(n) or 1)
+	if n < 1 then n = 1 end
+	if n > 9999 then n = 9999 end
+	return n
+end
+
+function CT:SetQueueQtyInput(n)
+	n = floor(tonumber(n) or 1)
+	if n < 1 then n = 1 end
+	if n > 9999 then n = 9999 end
+	self.queueQty = n
+	if self.queueQtyBox then self.queueQtyBox:SetText(tostring(n)) end
+end
+
+function CT:UpdateQueueBadge()
+	local it = self.selected
+	local n = 0
+	if it and it.id and NS.CraftQueue and NS.CraftQueue.GetCount then n = NS.CraftQueue:GetCount(it.id) or 0 end
+	if self.detSub and self.detSubBase and it then
+		self.detSub:SetText(self.detSubBase .. (n > 0 and ("  |cff33cccc· Queued: " .. tostring(n) .. "|r") or ""))
+	end
+	if self.queueCraftBtn and self.queueCraftBtn.SetAlpha then
+		local ok = false
+		if it and NS.CraftQueue and NS.CraftQueue.CanCraftSelected then ok = select(1, NS.CraftQueue:CanCraftSelected(it)) and true or false end
+		self.queueCraftBtn:SetAlpha(ok and 1 or 0.55)
+	end
+	if self.queueInfo then
+		local cq = it and NS.CraftQueue and NS.CraftQueue.GetCraftableCount and NS.CraftQueue:GetCraftableCount(it) or nil
+		self.queueInfo:SetText(cq and ("|cff8f8472" .. tostring(cq) .. " craftable|r") or "")
+	end
+end
+
+function CT:UpdateQueueToggle()
+	local b = self.queueToggleBtn
+	if not b then return end
+	local n = NS.CraftQueue and NS.CraftQueue.TotalQueuedCount and NS.CraftQueue:TotalQueuedCount() or 0
+	b:SetText(n > 0 and ("Queue (" .. tostring(n) .. ")") or "Queue")
+	local shown = NS.CraftQueue and NS.CraftQueue.IsMainQueueShown and NS.CraftQueue:IsMainQueueShown()
+	if b.SetActive then b:SetActive(shown and true or false) end
 end
 
 function CT:UpdateDetailStar()
@@ -1348,17 +1991,22 @@ function CT:UpdateDetail()
 	local it = self.selected
 	self:UpdateDetailStar()
 	for _, mb in ipairs(self.matBtns) do mb.mat = nil; mb:Hide() end
+	if self.viewChartBtn then self.viewChartBtn:SetShown(it ~= nil and it.id ~= nil) end
+	if self.queueBar then self.queueBar:SetShown(it ~= nil and it.id ~= nil) end
+	if self.queueQtyBox and it ~= self.qtyInputFor then
+		self.qtyInputFor = it
+		self:SetQueueQtyInput(1)
+	end
+	self:UpdateQueueBadge()
 	if not it then
 		self.matsShown = 0
 		self:LayoutMats()
 		self:UpdateSourcePanel()
 		self.detIcon:SetItem(nil, 1)
-		self.detTitle:SetText("|cff978a73Select a recipe to see its reagents, profit and sell rate|r")
+		self.detTitle:SetText("|cff978a73Select a recipe to see its breakdown|r")
 		self.detSub:SetText("")
-		self.detStats1:SetText("")
-		self.detStats2:SetText("")
-		self.detStats3:SetText("")
-		self.detStats4:SetText("")
+		if self.profitBanner then self.profitBanner:Hide() end
+		if self.kpiStrip then self.kpiStrip:Hide() end
 		return
 	end
 	self.detIcon:SetItem(it.icon, it.q)
@@ -1370,16 +2018,10 @@ function CT:UpdateDetail()
 	elseif (it.craftQty or 1) > 1 then
 		prodLine = "  |  Makes " .. it.craftQty
 	end
-	self.detSub:SetText((it.prof or "") .. "  |  " .. CDLong(it.cdDays) .. prodLine)
-	self.detStats1:SetText("|cff978a73Mats (AH):|r " .. NS.FormatMoney(it.matsCost)
-		.. "    |cff978a73Sell:|r " .. NS.FormatMoney(it.sellTotal)
-		.. "    |cff978a73After 5% cut:|r " .. NS.FormatMoney(floor((it.sellTotal or 0) * 0.95 + 0.5), true))
-	self.detStats2:SetText("|cff978a73Profit:|r " .. NS.FormatMoney(it.profit)
-		.. "    |cff978a73Margin:|r " .. MarginText(it.margin)
-		.. ((it.isCD and it.cdDays and it.cdDays > 0) and ("    |cff978a73Profit/Day:|r " .. ProfitColor(it.profitPerDay)) or ""))
-	self.detStats3:SetText(string.format("|cff978a73Sold/Day:|r %.1f (%d%% sell)    |cff978a73Listed:|r %s",
-		it.spd or 0, floor((it.sr or 0) * 100 + 0.5), NS.FormatInt(it.qty or 0)))
-	self.detStats4:SetText("Profit = sell price x 0.95 - AH cost of reagents")
+	self.detSubBase = (it.prof or "") .. "  |  " .. CDLong(it.cdDays) .. prodLine
+	self.detSub:SetText(self.detSubBase)
+	self:UpdateQueueBadge()
+	self:UpdateProfitPanel(it)
 
 	local mats = it.matsDetail or {}
 	self.matsShown = min(#mats, #self.matBtns)
@@ -1391,7 +2033,8 @@ function CT:UpdateDetail()
 		local base = NS.Engine.byId and NS.Engine.byId[m.id]
 		mb.icon:SetItem(base and base.icon or nil, m.q)
 		mb.txt:SetText(NS.QualityName(m.qty .. "x " .. m.name, m.q))
-		mb.sub:SetText(NS.FormatMoney(m.unit, true) .. " |cff6e6354ea|r  =  " .. NS.FormatMoney(m.total, true))
+		local vtag = m.vendor and " |cff8fd494(vendor)|r" or ""
+		mb.sub:SetText(NS.FormatMoney(m.unit, true) .. vtag .. " |cff6e6354ea|r  =  " .. NS.FormatMoney(m.total, true))
 		mb:Show()
 	end
 	self:UpdateSourcePanel()
@@ -2080,4 +2723,406 @@ function CT:AltOnlyTag(r)
 	local txt = alts[1]
 	if #alts > 1 then txt = txt .. " +" .. (#alts - 1) end
 	return " |cff978a73[" .. txt .. "]|r"
+end
+
+-- v1.1.0: recipe row that produces itemID (prefers one the selected characters know).
+function CT:FindRecipeForItem(itemID)
+	itemID = tonumber(itemID)
+	if not itemID then return nil end
+	local best
+	for _, r in ipairs(self:GetAllRows() or {}) do
+		if r.id == itemID then
+			if NS.IsCraftKnown and NS.IsCraftKnown(r) == true then return r end
+			best = best or r
+		end
+	end
+	return best
+end
+
+-- True when some recipe producing itemID is known (same lookup as the Crafts Known filter).
+function CT:HasKnownRecipeForItem(itemID)
+	itemID = tonumber(itemID)
+	if not itemID or not NS.IsCraftKnown then return false end
+	for _, r in ipairs(self:GetAllRows() or {}) do
+		if r.id == itemID and NS.IsCraftKnown(r) == true then return true end
+	end
+	return false
+end
+
+-- ---------------------------------------------------------------------------
+-- v1.1.0: Filters dropdown (UmbralMarketDB.craftFilters)
+-- ---------------------------------------------------------------------------
+local FILTER_DEFAULTS = { sortByProfit = false, profitableOnly = false, vendorNet = false, hideLowSold = false }
+local FILTER_KEYS = { "sortByProfit", "profitableOnly", "vendorNet", "hideLowSold" }
+
+function CT:GetCraftFilters()
+	if type(NS.db) ~= "table" then NS.db = {} end
+	local cf = NS.db.craftFilters
+	if type(cf) ~= "table" then cf = {}; NS.db.craftFilters = cf end
+	for k, v in pairs(FILTER_DEFAULTS) do
+		if type(cf[k]) ~= "boolean" then cf[k] = v end
+	end
+	return cf
+end
+
+function CT:CountActiveFilters()
+	local cf = self:GetCraftFilters()
+	local n = 0
+	for _, k in ipairs(FILTER_KEYS) do if cf[k] then n = n + 1 end end
+	return n
+end
+
+function CT:UpdateFiltersButton()
+	local b = self.filtersBtn
+	if not b then return end
+	local n = self:CountActiveFilters()
+	b.text:SetText(n > 0 and ("Filters (" .. n .. ") v") or "Filters v")
+	b:SetWidth(max(52, (b.text:GetStringWidth() or 40) + 20))
+	local open = self.filtersMenu and self.filtersMenu:IsShown()
+	b:SetActive(n > 0 or open)
+end
+
+-- Vendor sell price per unit from the item data (nil while unknown / not loaded).
+local vendorSellCache, vendorSellAsked = {}, {}
+function CT:GetVendorSellPrice(id)
+	id = tonumber(id)
+	if not id then return nil end
+	local c = vendorSellCache[id]
+	if c ~= nil then return c > 0 and c or nil end
+	local fn = (C_Item and C_Item.GetItemInfo) or GetItemInfo
+	if type(fn) ~= "function" then return nil end
+	local ok, name, _, _, _, _, _, _, _, _, _, sell = pcall(fn, id)
+	if ok and name then
+		vendorSellCache[id] = (type(sell) == "number" and sell > 0) and sell or 0
+		return vendorSellCache[id] > 0 and vendorSellCache[id] or nil
+	end
+	if not vendorSellAsked[id] and C_Item and C_Item.RequestLoadItemDataByID then
+		vendorSellAsked[id] = true
+		pcall(C_Item.RequestLoadItemDataByID, id)
+	end
+	return nil
+end
+
+local VENDOR_FIELDS = { "matsCost", "sellTotal", "profit", "profitPerDay", "margin", "priceMissing" }
+
+-- Vendor net ON: reagents priced at min(AH, vendor buy), crafted item sold to the vendor when that
+-- beats AH after the 5% cut. Base (AH) values are kept on the row and restored when turned OFF.
+function CT:ApplyVendorNet(rows, on)
+	local hasLive = NS.GetLivePrice and (NS.UmbralScan and NS.UmbralScan:GetLastScan() or 0) > 0
+	for _, r in ipairs(rows or {}) do
+		if on or hasLive then
+			if not r._ahBase then
+				local base = { mats = {} }
+				for _, k in ipairs(VENDOR_FIELDS) do base[k] = r[k] end
+				for i, m in ipairs(r.matsDetail or {}) do base.mats[i] = { unit = m.unit, total = m.total } end
+				r._ahBase = base
+			end
+			local base = r._ahBase
+			local matsCost, matsOk = 0, true
+			for i, m in ipairs(r.matsDetail or {}) do
+				local bm = base.mats[i] or { unit = m.unit, total = m.total }
+				local lp = hasLive and NS.GetLivePrice(m.id) or nil
+				local ah = (lp and lp > 0) and lp or (bm.unit or 0)
+				local unit, fromVendor = ah, false
+				if on then
+					local vb = NS.GetVendorBuyPrice and NS.GetVendorBuyPrice(m.id) or nil
+					vb = tonumber(vb)
+					if vb and vb > 0 and (ah <= 0 or vb < ah) then unit, fromVendor = vb, true end
+				end
+				if unit <= 0 then matsOk = false end
+				m.unit, m.total, m.vendor = unit, unit * (m.qty or 1), fromVendor or nil
+				matsCost = matsCost + m.total
+			end
+			local qty = r.craftQty or 1
+			local liveSell = (hasLive and r.id) and NS.GetLivePrice(r.id) or nil
+			local ahSellTotal = (liveSell and liveSell > 0) and (liveSell * qty) or base.sellTotal
+			local ahNet = ahSellTotal and ahSellTotal * 0.95 or nil
+			local revenue, soldToVendor = ahNet, false
+			if on then
+				local vs = r.id and self:GetVendorSellPrice(r.id) or nil
+				local vendorSale = vs and vs * qty or nil
+				if vendorSale and (not ahNet or vendorSale > ahNet) then
+					revenue, soldToVendor = vendorSale, true
+				end
+			end
+			r.matsCost = matsOk and matsCost or nil
+			r.sellTotal = soldToVendor and revenue or ahSellTotal
+			if revenue and matsOk then
+				r.profit = floor(revenue - matsCost + 0.5)
+			else
+				r.profit = nil
+			end
+			local cd = r.cdDays or 0
+			r.profitPerDay = r.profit and (cd > 0 and floor(r.profit / cd + 0.5) or r.profit) or nil
+			r.margin = (r.profit and r.matsCost and r.matsCost > 0) and (r.profit / r.matsCost) or nil
+			r.priceMissing = not (revenue and matsOk) or nil
+			r.vendorNet = on and true or nil
+			r.soldToVendor = soldToVendor or nil
+		elseif r._ahBase then
+			local base = r._ahBase
+			for _, k in ipairs(VENDOR_FIELDS) do r[k] = base[k] end
+			for i, m in ipairs(r.matsDetail or {}) do
+				local bm = base.mats[i]
+				if bm then m.unit, m.total = bm.unit, bm.total end
+				m.vendor = nil
+			end
+			r._ahBase = nil
+			r.vendorNet, r.soldToVendor = nil, nil
+		end
+	end
+end
+
+function CT:SetCraftFilter(key, value)
+	local cf = self:GetCraftFilters()
+	if FILTER_DEFAULTS[key] == nil then return end
+	value = value and true or false
+	cf[key] = value
+	if key == "sortByProfit" then
+		if value then
+			if NS.db.craftSortKey ~= "profit" or NS.db.craftSortAsc then
+				cf.prevSortKey, cf.prevSortAsc = NS.db.craftSortKey, NS.db.craftSortAsc and true or false
+			end
+			NS.db.craftSortKey, NS.db.craftSortAsc = "profit", false
+		elseif NS.db.craftSortKey == "profit" and not NS.db.craftSortAsc then
+			if cf.prevSortKey then
+				NS.db.craftSortKey = cf.prevSortKey
+				NS.db.craftSortAsc = cf.prevSortAsc and true or false
+			end
+		end
+	end
+	self:Refresh()
+	self:UpdateFiltersMenu()
+end
+
+local FILTER_MENU_ROWS = {
+	{ key = "sortByProfit", label = "Sort by profit", tip = "Sort the list by profit, highest first. Clicking a column header sorts by that column instead." },
+	{ key = "profitableOnly", label = "Profitable only", tip = "Hide recipes whose net profit is zero or less (or unknown)." },
+	{ key = "vendorNet", label = "Vendor net", tip = "Price reagents at the vendor when the vendor is cheaper than the AH, and count selling the crafted item to a vendor when that beats the AH after the 5% cut." },
+	{ key = "hideLowSold", label = "Hide < 1 sold/day", tip = "Hide recipes whose crafted item sells less than once a day." },
+}
+
+function CT:CreateFiltersMenu()
+	if self.filtersMenu then return self.filtersMenu end
+	local m = T.CreateFrame("Frame", "UmbralMarketCraftFiltersMenu", UIParent)
+	m:SetSize(210, 4 * 24 + 34)
+	m:SetFrameStrata("DIALOG")
+	m:SetClampedToScreen(true)
+	m:EnableMouse(true)
+	T.SkinPanel(m, true)
+	if m.SetBackdropColor then m:SetBackdropColor(0.06, 0.05, 0.04, 0.98) end
+	local title = m:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+	title:SetPoint("TOPLEFT", 12, -9)
+	title:SetText("|cfff3c95fFilters|r")
+	m.title = title
+	m.rows = {}
+	for i, def in ipairs(FILTER_MENU_ROWS) do
+		local cb = CreateFrame("CheckButton", nil, m, "UICheckButtonTemplate")
+		cb:SetSize(22, 22)
+		cb:SetPoint("TOPLEFT", m, "TOPLEFT", 8, -(26 + (i - 1) * 24))
+		local fs = cb:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+		fs:SetPoint("LEFT", cb, "RIGHT", 3, 0)
+		fs:SetText(def.label)
+		fs:SetTextColor(unpack(C.text))
+		cb.label = fs
+		cb.filterKey = def.key
+		cb:SetScript("OnClick", function(self)
+			CT:SetCraftFilter(def.key, self:GetChecked() and true or false)
+		end)
+		cb:SetScript("OnEnter", function()
+			fs:SetTextColor(unpack(C.gold))
+			if GameTooltip then
+				GameTooltip:SetOwner(cb, "ANCHOR_RIGHT")
+				GameTooltip:SetText(def.label, 0.953, 0.788, 0.373)
+				GameTooltip:AddLine(def.tip, 0.92, 0.89, 0.82, true)
+				GameTooltip:Show()
+			end
+		end)
+		cb:SetScript("OnLeave", function()
+			fs:SetTextColor(unpack(C.text))
+			if GameTooltip then GameTooltip:Hide() end
+		end)
+		m.rows[def.key] = cb
+	end
+	-- close on an outside click
+	m:SetScript("OnUpdate", function(self)
+		if type(IsMouseButtonDown) ~= "function" then return end
+		local down = (IsMouseButtonDown("LeftButton") or IsMouseButtonDown("RightButton")) and true or false
+		if down and not self._wasDown then
+			local overMenu = self.IsMouseOver and self:IsMouseOver()
+			local overBtn = CT.filtersBtn and CT.filtersBtn.IsMouseOver and CT.filtersBtn:IsMouseOver()
+			if not overMenu and not overBtn then self:Hide() end
+		end
+		self._wasDown = down
+	end)
+	m:SetScript("OnHide", function(self)
+		self._wasDown = nil
+		CT:UpdateFiltersButton()
+	end)
+	m:SetScript("OnShow", function() CT:UpdateFiltersButton() end)
+	local function closeMenu() if m:IsShown() then m:Hide() end end
+	if NS.UI and NS.UI.frame then NS.UI.frame:HookScript("OnHide", closeMenu) end
+	if self.frame then self.frame:HookScript("OnHide", closeMenu) end
+	m:Hide()
+	self.filtersMenu = m
+	if UISpecialFrames then tinsert(UISpecialFrames, "UmbralMarketCraftFiltersMenu") end
+	return m
+end
+
+function CT:UpdateFiltersMenu()
+	local m = self.filtersMenu
+	if not m then return end
+	local cf = self:GetCraftFilters()
+	for key, cb in pairs(m.rows) do cb:SetChecked(cf[key] and true or false) end
+end
+
+function CT:ToggleFiltersMenu()
+	local m = self:CreateFiltersMenu()
+	if m:IsShown() then m:Hide(); return end
+	m:ClearAllPoints()
+	m:SetPoint("TOPRIGHT", self.filtersBtn, "BOTTOMRIGHT", 0, -3)
+	self:UpdateFiltersMenu()
+	m:Show()
+end
+
+-- Vendor sell prices that arrive later, or new recorded vendor prices: re-price while Vendor net is on.
+if type(CreateFrame) == "function" then
+	local ev = CreateFrame("Frame")
+	pcall(ev.RegisterEvent, ev, "GET_ITEM_INFO_RECEIVED")
+	pcall(ev.RegisterEvent, ev, "MERCHANT_SHOW")
+	ev:SetScript("OnEvent", function(_, event, _, success)
+		if event == "GET_ITEM_INFO_RECEIVED" then
+			vendorSellCache = {}
+			if success == false then return end
+		end
+		if CT.frame and CT.frame.IsShown and CT.frame:IsShown() and CT:GetCraftFilters().vendorNet then
+			CT:Refresh(true)
+		end
+	end)
+end
+
+-- ---------------------------------------------------------------------------
+-- v1.1.0 revamp: hero Profit banner + KPI strip
+-- ---------------------------------------------------------------------------
+local EMERALD = { 0.31, 0.82, 0.545 }
+local CORAL = { 0.94, 0.48, 0.38 }
+
+local function SignedProfit(v)
+	if type(v) ~= "number" then return "|cff6e6354--|r" end
+	if v > 0 then return "|cff4fd18b+" .. PlainMoney(v) .. "|r" end
+	if v < 0 then return "|cfff07a62" .. PlainMoney(v) .. "|r" end
+	return "|cffcdbfa7" .. PlainMoney(0) .. "|r"
+end
+
+local function AnyVendorMat(it)
+	for _, m in ipairs(it.matsDetail or {}) do if m.vendor then return true end end
+	return false
+end
+
+function CT:UpdateProfitPanel(it)
+	local b = self.profitBanner
+	if not b or not it then return end
+	b:Show()
+	if self.kpiStrip then self.kpiStrip:Show() end
+	local p = it.profit
+	local bg, edge, acc
+	if type(p) == "number" and p > 0 then
+		bg, edge, acc = { 0.06, 0.22, 0.14, 0.55 }, { EMERALD[1], EMERALD[2], EMERALD[3], 0.45 }, EMERALD
+	elseif type(p) == "number" and p < 0 then
+		bg, edge, acc = { 0.25, 0.08, 0.08, 0.55 }, { CORAL[1], CORAL[2], CORAL[3], 0.45 }, CORAL
+	else
+		bg, edge, acc = { 0.10, 0.09, 0.07, 0.55 }, { 0.79, 0.64, 0.42, 0.35 }, { 0.79, 0.64, 0.42 }
+	end
+	b.bg:SetColorTexture(bg[1], bg[2], bg[3], bg[4])
+	for _, t in ipairs(b.edges) do t:SetColorTexture(edge[1], edge[2], edge[3], edge[4]) end
+	b.accent:SetColorTexture(acc[1], acc[2], acc[3], 0.9)
+	self.profitTone = (type(p) == "number" and p > 0 and "profit") or (type(p) == "number" and p < 0 and "loss") or "neutral"
+
+	local isCD = it.isCD and it.cdDays and it.cdDays > 0
+	-- v1.1.0: no "PROFIT / CRAFT" label inside the box (the hover tooltip still explains it)
+	b.label:SetText("")
+	b.label:Hide()
+	b.isCooldownProfit = isCD and true or false
+	b.value:SetText(SignedProfit(p))
+
+	-- compact box: label, amount, margin pill. Cooldown profit/day moves into the hover tooltip.
+	local pill = b.pill
+	b.perDay:SetText("")
+	b.perDay:Hide()
+	pill:ClearAllPoints()
+	pill:SetPoint("RIGHT", b, "RIGHT", -6, 0)
+	b.cooldownPerDay = (isCD and type(it.profitPerDay) == "number") and it.profitPerDay or nil
+	local m = it.margin
+	if type(m) == "number" then
+		local pct = m * 100
+		if pct > 0 then
+			pill.text:SetText(string.format("|cff4fd18b+%.0f%%|r", pct))
+			pill.bg:SetColorTexture(EMERALD[1], EMERALD[2], EMERALD[3], 0.16)
+		elseif pct < 0 then
+			pill.text:SetText(string.format("|cfff07a62%.0f%%|r", pct))
+			pill.bg:SetColorTexture(CORAL[1], CORAL[2], CORAL[3], 0.16)
+		else
+			pill.text:SetText("|cffcdbfa70%|r")
+			pill.bg:SetColorTexture(0.6, 0.55, 0.45, 0.14)
+		end
+	else
+		pill.text:SetText("|cff6e6354--|r")
+		pill.bg:SetColorTexture(0.6, 0.55, 0.45, 0.10)
+	end
+	local showPct = (not NS.GetSetting) or (NS.GetSetting("showProfitMarginPct") ~= false)
+	b.value:ClearAllPoints()
+	b.value:SetJustifyH("CENTER")
+	if showPct then
+		b:SetWidth(160)
+		pill:SetWidth(max(44, (pill.text:GetStringWidth() or 30) + 16))
+		pill:Show()
+		b.value:SetPoint("LEFT", b, "LEFT", 8, 0)
+		b.value:SetPoint("RIGHT", pill, "LEFT", -6, 0)
+	else
+		pill:Hide()
+		b:SetWidth(105)
+		b.value:SetPoint("LEFT", b, "LEFT", 8, 0)
+		b.value:SetPoint("RIGHT", b, "RIGHT", -8, 0)
+	end
+
+	-- KPI strip
+	local K = self.kpiCells
+	if not K then return end
+	local matsTxt = NS.FormatMoney(it.matsCost, true)
+	if it.vendorNet and AnyVendorMat(it) then matsTxt = matsTxt .. " |cff8fd494(vendor)|r" end
+	K[1].label:SetText("MATS COST")
+	K[1].value:SetText(matsTxt)
+
+	if it.soldToVendor then
+		K[2].label:SetText("SELL (VENDOR)")
+		K[2].value:SetText(NS.FormatMoney(it.sellTotal, true) .. " |cff8fd494(vendor)|r")
+	else
+		K[2].label:SetText("SELL (NET)")
+		if it.sellTotal then
+			K[2].value:SetText(NS.FormatMoney(floor(it.sellTotal * 0.95 + 0.5), true))
+		else
+			K[2].value:SetText("|cff6e6354--|r")
+		end
+	end
+
+	local spd = it.spd or 0
+	K[3].value:SetText((spd >= 100 and NS.FormatInt(spd) or string.format("%.1f", spd))
+		.. string.format(" |cff8f8472(%d%%)|r", floor((it.sr or 0) * 100 + 0.5)))
+	K[4].value:SetText(NS.FormatInt(it.qty or 0))
+
+	local sell = K[2]
+	sell.tipTitle = it.soldToVendor and "Sell (vendor)" or "Sell (net)"
+	if it.soldToVendor then
+		sell.tipLines = { "Sold to vendor: " .. PlainMoney(it.sellTotal or 0) }
+	elseif it.sellTotal then
+		local net = floor(it.sellTotal * 0.95 + 0.5)
+		sell.tipLines = {
+			"Gross: " .. PlainMoney(it.sellTotal),
+			"5% AH cut: -" .. PlainMoney(it.sellTotal - net),
+			"Net: " .. PlainMoney(net),
+		}
+	else
+		sell.tipLines = { "No sale price known." }
+	end
+	K[3].tipTitle = "Sold / day"
+	K[3].tipLines = { string.format("%.1f sold per day, %d%% sell rate", spd, floor((it.sr or 0) * 100 + 0.5)) }
 end

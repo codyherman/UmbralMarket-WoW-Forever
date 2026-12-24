@@ -1,7 +1,7 @@
 -- Core namespace, Umbral Market bronze-and-gold palette, formatters, SavedVariables, and slash commands.
 local ADDON_NAME, NS = ...
 NS.name = ADDON_NAME
-NS.version = "1.0.9"
+NS.version = "1.1.0"
 
 local floor, abs, max, min = math.floor, math.abs, math.max, math.min
 
@@ -109,6 +109,18 @@ function NS.FormatInt(n)
 	local s = tostring(abs(n))
 	local out = s:reverse():gsub("(%d%d%d)", "%1,"):reverse():gsub("^,", "")
 	return (n < 0 and "-" or "") .. out
+end
+
+-- v1.1.0: full gold / silver / copper readout (shows 0g 00s 00c for an empty purse).
+function NS.FormatGold(copper)
+	copper = tonumber(copper) or 0
+	local neg = copper < 0
+	local v = floor(math.abs(copper) + 0.5)
+	local g = floor(v / 10000)
+	local sv = floor((v % 10000) / 100)
+	local c = v % 100
+	return string.format("%s|cfff3c95f%s|r|cffc9a36bg|r |cffc9d0d8%02d|r|cff978a73s|r |cffdd8f5a%02d|r|cff978a73c|r",
+		neg and "|cfff07a62-|r" or "", NS.FormatInt(g), sv, c)
 end
 
 function NS.FormatMoney(copper, compact)
@@ -278,7 +290,11 @@ end
 local DEFAULTS = {
 	windowSize = { 1080, 700 },
 	windowPos = nil,
-	activeTab = "overview",
+	activeTab = "dashboard",
+	dashChar = "ALL",
+	dashTimeframe = "ALL",
+	dashActFilter = "all",
+	goldTracker = {},
 	subView = "all",
 	category = "all",
 	sortKey = "gpd",
@@ -295,6 +311,7 @@ local DEFAULTS = {
 		stock = 118,
 	},
 	minimap = { angle = 240, hide = false },
+	settings = {},
 	raidRole = "caster",
 	raidNight = "relaxed",
 	raidGroup = "hyjal",
@@ -442,16 +459,157 @@ function NS.ResetMarketColumns()
 	db.marketColumns = { order = order, hidden = {} }
 end
 
+NS.CRAFTS_COL_DEFAULT_ORDER = { "recipe", "prof", "cd", "mats", "sell", "profit", "margin", "ppd", "spd" }
+NS.CRAFTS_COL_DEFAULT_WIDTHS = {
+	recipe = 210, prof = 104, cd = 156, mats = 90, sell = 90, profit = 92, margin = 60, ppd = 88, spd = 66,
+}
+
+function NS.NormalizeCraftsColOrder(list)
+	local def = NS.CRAFTS_COL_DEFAULT_ORDER
+	local known = {}
+	for _, k in ipairs(def) do known[k] = true end
+	local out, seen = {}, {}
+	if type(list) == "table" then
+		for i = 1, #list do
+			local k = list[i]
+			if type(k) == "string" and known[k] and not seen[k] then
+				seen[k] = true
+				out[#out + 1] = k
+			end
+		end
+	end
+	for _, k in ipairs(def) do
+		if not seen[k] then out[#out + 1] = k end
+	end
+	return out
+end
+
+function NS.ResetCraftsColumns()
+	local db = NS.db
+	if type(db) ~= "table" then return end
+	local order = {}
+	for i, k in ipairs(NS.CRAFTS_COL_DEFAULT_ORDER) do order[i] = k end
+	db.craftsColOrder = order
+	db.craftsColWidths = {}
+	for k, v in pairs(NS.CRAFTS_COL_DEFAULT_WIDTHS) do db.craftsColWidths[k] = v end
+	if NS.CraftsTab and NS.CraftsTab.frame then
+		if NS.CraftsTab.LayoutColumns then pcall(NS.CraftsTab.LayoutColumns, NS.CraftsTab) end
+		if NS.CraftsTab.RenderVisibleRows then pcall(NS.CraftsTab.RenderVisibleRows, NS.CraftsTab) end
+	end
+end
+
 function NS.ResetLayout()
 	NS.db.windowSize = { DEFAULTS.windowSize[1], DEFAULTS.windowSize[2] }
 	NS.db.windowPos = nil
 	NS.db.colWidths = {}
 	for k, v in pairs(DEFAULTS.colWidths) do NS.db.colWidths[k] = v end
 	NS.ResetMarketColumns()
+	NS.ResetCraftsColumns()
 	if NS.OverviewTab and NS.OverviewTab.RefreshColumnsMenu then NS.OverviewTab:RefreshColumnsMenu() end
 	if NS.UI and NS.UI.ApplyResetLayout then
 		NS.UI:ApplyResetLayout()
 	end
+end
+
+-- ---------------------------------------------------------------------------
+-- v1.1.0 Settings (UmbralMarketDB.settings): item tooltips + Dashboard / QoL toggles.
+-- ---------------------------------------------------------------------------
+NS.SETTING_DEFAULTS = {
+	tooltipEnabled = true,
+	tooltipShiftOnly = false,
+	tooltipShowPrice = true,
+	tooltipShow7d = true,
+	tooltipShowPct = true,
+	tooltipShowSold = true,
+	tooltipShowMyAvgSale = true,
+	tooltipShowMyAvgBuy = true,
+	tooltipShowOnHand = true,
+	tooltipShowCraftProfit = true,
+	tooltipShowVendorBuy = true,
+	openToDashboard = true,
+	showMinimap = true,
+	autoImportTSM = true,
+	showHeaderGold = true,
+	showUmbralScanButton = true,
+	showAHQueuePanel = true,
+	showProfessionQueuePanel = true,
+	showProfessionOverlay = true,
+	promptVendorBuy = true,
+	showProfitMarginPct = true,
+	-- v1.1.0: order of the Umbral Market lines in item tooltips (drag to reorder in Settings)
+	tooltipOrder = { "price", "avg7d", "sold", "myAvgSale", "myAvgBuy", "onHand", "craftProfit", "vendorBuy" },
+}
+NS.DEFAULT_SETTINGS = NS.SETTING_DEFAULTS
+
+local function SettingsTable()
+	if type(NS.db) ~= "table" then NS.db = {} end
+	if type(NS.db.settings) ~= "table" then NS.db.settings = {} end
+	return NS.db.settings
+end
+
+
+local function CopyDefault(v)
+	if type(v) ~= "table" then return v end
+	local out = {}
+	for i, x in ipairs(v) do out[i] = x end
+	return out
+end
+
+-- Clean copy of a tooltip order: keeps the user's order, drops unknown / duplicate keys,
+-- and appends any known keys that are missing (in default order).
+function NS.NormalizeTooltipOrder(list)
+	local def = NS.SETTING_DEFAULTS.tooltipOrder
+	local known = {}
+	for _, k in ipairs(def) do known[k] = true end
+	local out, seen = {}, {}
+	if type(list) == "table" then
+		for i = 1, #list do
+			local k = list[i]
+			if type(k) == "string" and known[k] and not seen[k] then
+				seen[k] = true
+				out[#out + 1] = k
+			end
+		end
+	end
+	for _, k in ipairs(def) do
+		if not seen[k] then out[#out + 1] = k end
+	end
+	return out
+end
+
+function NS.GetTooltipOrder()
+	return NS.NormalizeTooltipOrder(SettingsTable().tooltipOrder)
+end
+
+function NS.GetSetting(key)
+	local st = SettingsTable()
+	local v = st[key]
+	if v == nil then return CopyDefault(NS.SETTING_DEFAULTS[key]) end
+	if key == "tooltipOrder" then return NS.NormalizeTooltipOrder(v) end
+	return v
+end
+
+function NS.SetSetting(key, val)
+	if NS.SETTING_DEFAULTS[key] == nil then return end
+	if val == nil then val = NS.SETTING_DEFAULTS[key] end
+	if key == "tooltipOrder" then
+		SettingsTable()[key] = NS.NormalizeTooltipOrder(val)
+		return
+	end
+	SettingsTable()[key] = val and true or false
+end
+
+function NS.ResetSettings()
+	local st = SettingsTable()
+	for k in pairs(NS.SETTING_DEFAULTS) do st[k] = nil end
+	for k, v in pairs(NS.SETTING_DEFAULTS) do st[k] = CopyDefault(v) end
+	if NS.db then
+		NS.db.dashChartMode = "clean"
+		if type(NS.db.minimap) == "table" then NS.db.minimap.hide = false end
+	end
+	if NS.Minimap and NS.Minimap.ApplyVisibility then pcall(NS.Minimap.ApplyVisibility, NS.Minimap) end
+	if NS.UmbralScan and NS.UmbralScan.ApplyVisibility then pcall(NS.UmbralScan.ApplyVisibility, NS.UmbralScan) end
+	if NS.CraftQueue and NS.CraftQueue.ApplyVisibility then pcall(NS.CraftQueue.ApplyVisibility, NS.CraftQueue) end
 end
 
 function NS.Print(msg)
@@ -2009,6 +2167,11 @@ if CreateFrame then
 			-- v1.0.4: the per-tab Favorites filters are gone (Favorites is a top-level tab); clear any saved ones
 			UmbralMarketDB.favOnly = false
 			if UmbralMarketDB.craftKind == "favorites" then UmbralMarketDB.craftKind = "all" end
+			-- v1.1.0: make the new Dashboard the default front page on upgrade
+			if not UmbralMarketDB.v110DashboardDefaulted then
+				UmbralMarketDB.v110DashboardDefaulted = true
+				UmbralMarketDB.activeTab = "dashboard"
+			end
 			if NS.Engine and NS.Engine.Build then
 				NS.Engine:Build()
 			end
@@ -2027,6 +2190,9 @@ if CreateFrame then
 		if cmd == "reset" then
 			NS.ResetLayout()
 			NS.Print("Window size, position, and column widths reset.")
+			return
+		elseif cmd == "dash" or cmd == "dashboard" or cmd == "gold" then
+			if NS.UI then NS.UI:ShowTab("dashboard") end
 			return
 		elseif cmd == "raid" then
 			if NS.UI then NS.UI:ShowTab("raid") end
@@ -2060,7 +2226,7 @@ if CreateFrame then
 			if NS.UI then NS.UI:ShowTab("favorites") end
 			return
 		elseif cmd == "help" then
-			NS.Print("Commands: /um (toggle), /um cheap | dear | low | cd | crafts | favorites | bubble | raid | reset")
+			NS.Print("Commands: /um (toggle), /um dash | cheap | dear | low | cd | crafts | favorites | bubble | raid | reset")
 			return
 		end
 		if NS.UI then NS.UI:Toggle() end

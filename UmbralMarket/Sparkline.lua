@@ -193,6 +193,7 @@ function S.CreateDetailChart(parent)
 	f.dots = {}
 	f.xlabels = {}
 	f.points = {}
+	f.volBars = {} -- v1.1.0: semi-transparent AH stock bars along the bottom of the plot
 
 	local plot = CreateFrame("Frame", nil, f)
 	plot:SetPoint("TOPLEFT", 68, -8)
@@ -295,6 +296,89 @@ function S.CreateDetailChart(parent)
 		return t
 	end
 
+	-- v1.1.0: volume (listed quantity) bar, drawn on BACKGROUND so the price line / dots stay on top
+	local function GetVolBar(idx)
+		local b = f.volBars[idx]
+		if not b then
+			b = plot:CreateTexture(nil, "BACKGROUND")
+			f.volBars[idx] = b
+		end
+		return b
+	end
+	f.volColor = { 0.42, 0.68, 0.74 } -- soft cool teal
+	f.VOL_ALPHA, f.VOL_HOVER_ALPHA, f.VOL_FRAC = 0.26, 0.45, 0.38
+
+	-- subtle legend in the top-right of the plot ("bars = AH stock"), shown only when bars are drawn
+	f.lblVol = plot:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+	f.lblVol:SetPoint("TOPRIGHT", plot, "TOPRIGHT", -4, -1)
+	f.lblVol:SetText("|cff6e6354bars = AH stock|r")
+	f.lblVol:Hide()
+
+	-- Recolor bars: the hovered point's bar brightens slightly.
+	function f:UpdateVolHighlight()
+		local bars = self.volBars
+		if not bars then return end
+		local col = self.volColor
+		for idx, b in pairs(bars) do
+			if b._shown then
+				local a = (self.hoverIdx ~= nil and idx == self.hoverIdx) and self.VOL_HOVER_ALPHA or self.VOL_ALPHA
+				b._alpha = a
+				b:SetColorTexture(col[1], col[2], col[3], a)
+			end
+		end
+	end
+
+	-- Draw one bar per point that has a real listed quantity (p.q). Points without q get no bar.
+	-- Returns true when at least one bar was drawn.
+	function f:DrawVolBars(pts, X, pw, ph, n)
+		HidePool(self.volBars)
+		local maxQ, nQ = 0, 0
+		for i = 1, n do
+			local q = pts[i].q
+			if type(q) == "number" and q >= 0 then
+				nQ = nQ + 1
+				if q > maxQ then maxQ = q end
+			end
+		end
+		self.hasVol = false
+		if nQ == 0 or maxQ <= 0 then
+			self.lblVol:Hide()
+			return false
+		end
+		-- typical spacing between neighbouring points -> bar width (leave a small gap)
+		local gaps = {}
+		for i = 2, n do
+			local g = X(i) - X(i - 1)
+			if g > 0.5 then gaps[#gaps + 1] = g end
+		end
+		table.sort(gaps)
+		local spacing = (#gaps > 0) and gaps[max(1, floor(#gaps / 2))] or (pw / max(1, n))
+		local bw = max(2, min(18, floor(spacing * 0.62)))
+		local maxH = ph * self.VOL_FRAC
+		local col = self.volColor
+		for i = 1, n do
+			local q = pts[i].q
+			if type(q) == "number" and q > 0 then
+				local b = GetVolBar(i)
+				local h = max(1, (q / maxQ) * maxH)
+				local x = X(i) - bw / 2
+				if x < 0 then x = 0 end
+				if x + bw > pw then x = pw - bw end
+				b:ClearAllPoints()
+				b:SetPoint("BOTTOMLEFT", self.plot, "BOTTOMLEFT", x, 0)
+				b:SetSize(bw, h)
+				b:SetColorTexture(col[1], col[2], col[3], self.VOL_ALPHA)
+				b._alpha = self.VOL_ALPHA
+				b._q = q
+				b:Show()
+			end
+		end
+		self.hasVol = true
+		if ph >= 60 and pw >= 240 then self.lblVol:Show() else self.lblVol:Hide() end
+		self:UpdateVolHighlight()
+		return true
+	end
+
 	function f:SetEmptyText(text)
 		self.emptyText = text
 	end
@@ -327,8 +411,9 @@ function S.CreateDetailChart(parent)
 		elseif (id == "24h" or id == "3d") and info.partial then
 			note = ", filling in"
 		end
+		local volHint = self.hasVol and "  |cff6e6354(bars = AH stock)|r" or ""
 		self.lblHover:SetText(string.format("|cff978a73%s %s (%d pts%s) - hover for details|r",
-			short, unit or "points", #pts, note))
+			short, unit or "points", #pts, note) .. volHint)
 		local a, b = pts[1], pts[#pts]
 		if a and b and a.t and b.t then
 			if info.t0 and info.t1 then
@@ -387,6 +472,9 @@ function S.CreateDetailChart(parent)
 		HidePool(self.dots)
 		HidePool(self.xlabels)
 		HidePool(self.ticks)
+		HidePool(self.volBars)
+		if self.lblVol then self.lblVol:Hide() end
+		self.hasVol = false
 		self.cursor:Hide()
 		self.hoverDot:Hide()
 		self.scale = nil
@@ -475,8 +563,11 @@ function S.CreateDetailChart(parent)
 		end
 		self:PlaceMidLabel(wy)
 
-		local col = C.gold
-		if self.pct and self.pct <= -0.02 then col = C.cheap
+			-- v1.1.0: AH stock bars along the bottom (only real listed quantities; hidden when none)
+			self:DrawVolBars(pts, X, pw, ph, #pts)
+
+			local col = C.gold
+			if self.pct and self.pct <= -0.02 then col = C.cheap
 		elseif self.pct and self.pct >= 0.02 then col = C.dear end
 
 		local n = #pts
@@ -562,14 +653,18 @@ function S.CreateDetailChart(parent)
 						for _, q in ipairs(placed) do
 							if math.abs(q[1] - cx) < q[2] + half then clash = true; break end
 						end
-						-- keep clear of the "Now" label at the right edge
-						if pw - x < 26 then clash = true end
+						-- keep clear of the "Now" label at the right edge (v1.1.0: compare the
+						-- clamped label's right edge with where "Now" starts, so a shifted label
+						-- like "Dec 22" can never run into "Now")
+						local nowHalf = 3 * 3 + 4
+						if cx + half > pw - (2 * nowHalf) - 6 then clash = true end
 						if not clash then
 							li = li + 1
 							local lab = GetXLabel(li)
 							lab:ClearAllPoints()
 							lab:SetText(text)
 							lab:SetPoint("TOP", self.plot, "BOTTOMLEFT", cx, -5)
+							lab._cx = cx
 							placed[#placed + 1] = { cx, half }
 						end
 					end
@@ -581,6 +676,7 @@ function S.CreateDetailChart(parent)
 			lab:ClearAllPoints()
 			lab:SetText("Now")
 			lab:SetPoint("TOPRIGHT", self.plot, "BOTTOMRIGHT", 0, -5)
+			lab._cx = pw - #"Now" * 3
 		else
 			local picks = { 1 }
 			if n >= 5 then picks[#picks + 1] = floor(n / 2) + 1 end
@@ -618,6 +714,7 @@ function S.CreateDetailChart(parent)
 		f.cursor:Hide()
 		f.hoverDot:Hide()
 		f.hoverIdx = nil
+		f:UpdateVolHighlight()
 		if GameTooltip and GameTooltip:IsOwned(plot) then GameTooltip:Hide() end
 		f:DefaultFooter()
 	end
@@ -643,6 +740,7 @@ function S.CreateDetailChart(parent)
 		end
 		self.hoverPts = pts
 		self.hoverIdx = best
+		self:UpdateVolHighlight()
 		local p = pts[best]
 		local px = self.scale.X(best)
 		local py = self.scale.Y(p.v)

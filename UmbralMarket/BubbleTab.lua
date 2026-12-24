@@ -140,7 +140,7 @@ function BB:Create(parent)
 				if it.hoursLeft then
 					GameTooltip:AddDoubleLine("Stock:", string.format("%d listed (~%.1fh supply)", it.qty or 0, it.hoursLeft), 0.8, 0.75, 0.65, 1, 1, 1)
 				end
-				GameTooltip:AddLine("|cff978a73Click bubble to open in Market Grid|r")
+				GameTooltip:AddLine("|cff978a73Click bubble to open in Auction House|r")
 				GameTooltip:Show()
 			end
 		end)
