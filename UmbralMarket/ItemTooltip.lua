@@ -5,7 +5,7 @@ local _, NS = ...
 local TT = {}
 NS.ItemTooltip = TT
 
-local floor = math.floor
+local floor, max = math.floor, math.max
 local MUTED = "|cff8f8472"
 local LABEL_R, LABEL_G, LABEL_B = 0.80, 0.75, 0.65
 local UP, DOWN = "|cff4fd18b", "|cfff07a62"
@@ -229,22 +229,121 @@ TT.ScanMerchant = TT.ScanMerchant
 
 TT.DEFAULT_ORDER = { "price", "avg7d", "sold", "myAvgSale", "myAvgBuy", "onHand", "vendorBuy", "craftProfit" }
 
+-- Read stack count from a bag/slot if its item matches `expectId` (guards against false positives).
+local function BagSlotCount(bag, slot, expectId)
+	if type(bag) ~= "number" or type(slot) ~= "number" or slot < 1 then return nil end
+	if C_Container and type(C_Container.GetContainerItemInfo) == "function" then
+		local ok, info = pcall(C_Container.GetContainerItemInfo, bag, slot)
+		if ok and type(info) == "table" and type(info.stackCount) == "number" and info.stackCount > 0 then
+			if not expectId or info.itemID == expectId or ItemIDFromLink(info.hyperlink) == expectId then
+				return info.stackCount
+			end
+		end
+	elseif type(GetContainerItemInfo) == "function" then
+		local ok, _, count, _, _, _, _, link, _, _, itemID = pcall(GetContainerItemInfo, bag, slot)
+		if ok and type(count) == "number" and count > 0 then
+			if not expectId or itemID == expectId or ItemIDFromLink(link) == expectId then
+				return count
+			end
+		end
+	end
+	return nil
+end
+
+-- Determine the hovered item's stack size from the tooltip or its owner frame (Blizzard bags, BetterBags, etc.).
+function TT:GetHoveredStackCount(tooltip, id)
+	if type(tooltip) ~= "table" then return 1 end
+	if rawget(tooltip, "_umbralStackItem") == id and type(rawget(tooltip, "_umbralStackCount")) == "number" then
+		return max(1, floor(tooltip._umbralStackCount))
+	end
+	local owner = type(tooltip.GetOwner) == "function" and tooltip:GetOwner() or nil
+	if type(owner) == "table" then
+		-- BetterBags item button data
+		local d = rawget(owner, "data")
+		if type(d) == "table" then
+			local ii = rawget(d, "itemInfo")
+			if type(ii) == "table" and type(ii.currentItemCount) == "number" and ii.currentItemCount > 0 then
+				if not id or not ii.itemID or ii.itemID == id then
+					return floor(ii.currentItemCount)
+				end
+			end
+			if type(d.bagid) == "number" and type(d.slotid) == "number" then
+				local c = BagSlotCount(d.bagid, d.slotid, id)
+				if c then
+					tooltip._umbralBag, tooltip._umbralSlot = d.bagid, d.slotid
+					return floor(c)
+				end
+			end
+		end
+		-- Standard / BetterBags container button methods or fields
+		local bag = (type(owner.GetBagID) == "function" and select(2, pcall(owner.GetBagID, owner))) or rawget(owner, "bagID")
+		local slot = (type(owner.GetSlotID) == "function" and select(2, pcall(owner.GetSlotID, owner))) or rawget(owner, "slotID")
+		if type(bag) == "number" and type(slot) == "number" then
+			local c = BagSlotCount(bag, slot, id)
+			if c then
+				tooltip._umbralBag, tooltip._umbralSlot = bag, slot
+				return floor(c)
+			end
+		end
+		-- Classic Blizzard ContainerFrameItemButton / BankFrameItemButton (parent:GetID() = bag, self:GetID() = slot)
+		local parent = type(owner.GetParent) == "function" and owner:GetParent() or nil
+		if type(parent) == "table" and type(parent.GetID) == "function" and type(owner.GetID) == "function" then
+			local okB, pBag = pcall(parent.GetID, parent)
+			local okS, oSlot = pcall(owner.GetID, owner)
+			if okB and okS and type(pBag) == "number" and type(oSlot) == "number" and oSlot >= 1 then
+				local c = BagSlotCount(pBag, oSlot, id)
+				if c then
+					tooltip._umbralBag, tooltip._umbralSlot = pBag, oSlot
+					return floor(c)
+				end
+			end
+		end
+		-- Generic fallback: button.count or button.Count:GetText()
+		local direct = rawget(owner, "count") or rawget(owner, "itemCount")
+		if type(direct) == "number" and direct > 1 and direct <= 9999 then
+			return floor(direct)
+		end
+		local countFS = rawget(owner, "Count")
+		if type(countFS) == "table" and type(countFS.GetText) == "function" then
+			local okT, txt = pcall(countFS.GetText, countFS)
+			local n = okT and tonumber(txt) or nil
+			if n and n > 1 and n <= 9999 then return floor(n) end
+		end
+	end
+	return 1
+end
+
 -- Builds the lines without drawing; returns a list of { left, right } or nil when nothing to show.
-function TT:BuildLines(id)
+function TT:BuildLines(id, stackCount)
 	id = tonumber(id)
 	if not id then return nil end
 	if Setting("tooltipEnabled") == false then return nil end
 	if Setting("tooltipShiftOnly") == true and not ShiftDown() then return nil end
+	local mult = 1
+	if ShiftDown() and type(stackCount) == "number" and stackCount > 1 then
+		mult = floor(stackCount)
+	end
 	local E = NS.Engine
 	if E and not E.ready and E.Build then pcall(E.Build, E) end
 	local item = E and E.byId and E.byId[id] or nil
 	local livePrice, liveQty, liveAge, isLive
 	if NS.GetLivePrice then livePrice, liveQty, liveAge, isLive = NS.GetLivePrice(id) end
+	-- v1.1.0: Settings > Price Sources priority (defaults reproduce the live-then-snapshot price)
+	local prefPrice, prefSrc, prefMeta
+	local customSrc = false
+	if NS.GetPreferredPrice then
+		local ok, p, src, meta = pcall(NS.GetPreferredPrice, id, item and item.mkt or nil)
+		if ok then prefPrice, prefSrc, prefMeta = p, src, meta end
+		customSrc = NS.IsDefaultPriceSources ~= nil and not NS.IsDefaultPriceSources()
+	end
+	if customSrc then
+		isLive = prefSrc == "live" and prefPrice ~= nil
+	end
 	local st = MyStats(id)
 	local profit = CraftProfit(id)
 	local total, parts = self:GetOnHand(id)
 	local vendorBuy = NS.GetVendorBuyPrice and NS.GetVendorBuyPrice(id) or self:GetVendorBuy(id)
-	local known = item ~= nil or isLive or profit ~= nil or (st and (st.soldQty > 0 or st.boughtQty > 0)) or (total or 0) > 0
+	local known = item ~= nil or isLive or (prefPrice ~= nil) or profit ~= nil or (st and (st.soldQty > 0 or st.boughtQty > 0)) or (total or 0) > 0
 		or (vendorBuy ~= nil and Setting("tooltipShowVendorBuy") ~= false)
 	if not known then return nil end
 
@@ -255,20 +354,28 @@ function TT:BuildLines(id)
 	if isLive then
 		local lbl = (NS.UmbralScan and NS.UmbralScan.FormatLiveAge) and NS.UmbralScan:FormatLiveAge(liveAge) or "Live"
 		age = UP .. lbl .. "|r"
+	elseif customSrc and (prefSrc == "tsm" or prefSrc == "auctionator") and prefMeta and prefMeta.label then
+		age = MUTED .. prefMeta.label .. "|r"
 	else
 		age = (ts and NS.FormatAgo) and (MUTED .. NS.FormatAgo(ts) .. "|r") or ""
 	end
-	lines[#lines + 1] = { "|cfff3c95fUmbral Market|r", age }
+	local hdrLeft = (mult > 1) and ("|cfff3c95fUmbral Market|r " .. MUTED .. "(x" .. mult .. ")|r") or "|cfff3c95fUmbral Market|r"
+	lines[#lines + 1] = { hdrLeft, age }
 
 	-- v1.1.0: each enabled line is built by key, then drawn in the user's tooltipOrder.
 	local built = {}
 	local effPrice = (isLive and livePrice) or (item and item.mkt) or 0
+	if prefPrice and prefPrice > 0 then
+		effPrice = prefPrice
+	elseif customSrc then
+		effPrice = 0
+	end
 	if Setting("tooltipShowPrice") ~= false and effPrice > 0 then
 		-- v1.1.0 polish: the % vs 7d now sits on the 7-day average line
-		built.price = { "AH Price", Money(effPrice) }
+		built.price = { "AH Price", Money(effPrice * mult) }
 	end
 	if item and Setting("tooltipShow7d") ~= false and (item.weekMed or 0) > 0 then
-		local txt = Money(item.weekMed)
+		local txt = Money(item.weekMed * mult)
 		local weekMed = item.weekMed or 0
 		local pctVal = (isLive and effPrice > 0) and ((effPrice / weekMed) - 1) or item.pct
 		local effQty = (isLive and (liveQty or 0) > 0) and liveQty or (item.qty or 0)
@@ -291,20 +398,20 @@ function TT:BuildLines(id)
 		built.sold = { "Sold per day", string.format("%.1f", item.spd) }
 	end
 	if st and Setting("tooltipShowMyAvgSale") ~= false and (st.soldQty or 0) > 0 then
-		built.myAvgSale = { "Your avg sale", Money(st.avgSaleCopper) }  -- counts live in the Ledger
+		built.myAvgSale = { "Your avg sale", Money(st.avgSaleCopper * mult) }  -- counts live in the Ledger
 	end
 	if st and Setting("tooltipShowMyAvgBuy") ~= false and (st.boughtQty or 0) > 0 then
-		built.myAvgBuy = { "Your avg buy", Money(st.avgBuyCopper) }  -- counts live in the Ledger
+		built.myAvgBuy = { "Your avg buy", Money(st.avgBuyCopper * mult) }  -- counts live in the Ledger
 	end
 	if Setting("tooltipShowOnHand") ~= false and (total or 0) > 0 then
 		built.onHand = { "On hand", OnHandText(total, parts) }
 	end
 	if vendorBuy and Setting("tooltipShowVendorBuy") ~= false then
-		built.vendorBuy = { "Vendor buy", Money(vendorBuy) }
+		built.vendorBuy = { "Vendor buy", Money(vendorBuy * mult) }
 	end
 	if profit ~= nil and Setting("tooltipShowCraftProfit") ~= false then
 		local col = profit < 0 and DOWN or UP
-		built.craftProfit = { "Profit per craft", col .. Money(profit) .. "|r" }
+		built.craftProfit = { "Profit per craft", col .. Money(profit * mult) .. "|r" }
 	end
 	local order = NS.GetTooltipOrder and NS.GetTooltipOrder() or TT.DEFAULT_ORDER
 	for _, key in ipairs(order) do
@@ -315,14 +422,17 @@ function TT:BuildLines(id)
 end
 
 -- Per-tooltip guard: one block per tooltip pass. Cleared when the tooltip is cleared or hidden.
-function TT:Add(tooltip, id)
+function TT:Add(tooltip, id, stackCount)
 	if type(tooltip) ~= "table" or type(tooltip.AddDoubleLine) ~= "function" then return false end
 	id = tonumber(id)
 	if not id then return false end
 	if rawget(tooltip, "_umbralTipItem") == id then return false end
-	local ok, lines = pcall(TT.BuildLines, TT, id)
+	local sc = tonumber(stackCount) or self:GetHoveredStackCount(tooltip, id)
+	local ok, lines = pcall(TT.BuildLines, TT, id, sc)
 	if not ok or not lines then return false end
 	tooltip._umbralTipItem = id
+	tooltip._umbralStackItem = id
+	tooltip._umbralStackCount = sc
 	for i, l in ipairs(lines) do
 		if i == 1 then
 			tooltip:AddDoubleLine(l[1], l[2], 1, 1, 1, 0.56, 0.52, 0.45)
@@ -335,7 +445,13 @@ function TT:Add(tooltip, id)
 end
 
 local function ClearGuard(tooltip)
-	if type(tooltip) == "table" then tooltip._umbralTipItem = nil end
+	if type(tooltip) == "table" then
+		tooltip._umbralTipItem = nil
+		tooltip._umbralStackItem = nil
+		tooltip._umbralStackCount = nil
+		tooltip._umbralBag = nil
+		tooltip._umbralSlot = nil
+	end
 end
 TT.ClearGuard = ClearGuard
 
@@ -386,7 +502,27 @@ function TT:Init()
 			pcall(f.RegisterEvent, f, "BANKFRAME_OPENED")
 			pcall(f.RegisterEvent, f, "MERCHANT_SHOW")
 			pcall(f.RegisterEvent, f, "PLAYER_LOGIN")
-			f:SetScript("OnEvent", function(_, event)
+			pcall(f.RegisterEvent, f, "MODIFIER_STATE_CHANGED")
+			f:SetScript("OnEvent", function(_, event, key)
+				if event == "MODIFIER_STATE_CHANGED" then
+					if key ~= "LSHIFT" and key ~= "RSHIFT" then return end
+					if not (GameTooltip and GameTooltip.IsShown and GameTooltip:IsShown()) then return end
+					if not rawget(GameTooltip, "_umbralTipItem") then return end
+					local owner = GameTooltip.GetOwner and GameTooltip:GetOwner() or nil
+					local bag, slot = rawget(GameTooltip, "_umbralBag"), rawget(GameTooltip, "_umbralSlot")
+					if owner and type(owner.GetScript) == "function" then
+						local onEnter = owner:GetScript("OnEnter")
+						local over = (type(owner.IsMouseOver) ~= "function") or owner:IsMouseOver()
+						if type(onEnter) == "function" and over then
+							pcall(onEnter, owner)
+							return
+						end
+					end
+					if type(bag) == "number" and type(slot) == "number" and type(GameTooltip.SetBagItem) == "function" then
+						pcall(GameTooltip.SetBagItem, GameTooltip, bag, slot)
+					end
+					return
+				end
 				if event == "BANKFRAME_OPENED" then bankSeen = true end
 				if event == "MERCHANT_SHOW" then pcall(TT.ScanMerchant, TT) end
 				-- tooltips created late still get hooked

@@ -124,6 +124,22 @@ function ST:Layout()
 	self.preview:SetWidth(boxW)
 	self:LayoutRows()
 	self:UpdatePreview()
+	self:LayoutPriceSources()
+end
+
+-- Price Sources sits under the live preview, inside the preview column.
+function ST:LayoutPriceSources()
+	if not self.psAnchor then return end
+	local pcol = self.previewCol
+	local pw = (pcol.GetWidth and pcol:GetWidth()) or 220
+	local boxH = (self.preview.GetHeight and self.preview:GetHeight()) or 200
+	local top = -(22 + boxH + 30)
+	self.psLabel:ClearAllPoints()
+	self.psLabel:SetPoint("TOPLEFT", pcol, "TOPLEFT", 2, top)
+	self.psAnchor:ClearAllPoints()
+	self.psAnchor:SetPoint("TOPLEFT", pcol, "TOPLEFT", 0, top - 18)
+	self.psAnchor:SetPoint("TOPRIGHT", pcol, "TOPRIGHT", 0, top - 18)
+	self:LayoutPriceRows()
 end
 
 -- ---------------------------------------------------------------------------
@@ -422,6 +438,252 @@ function ST:UpdatePreview()
 end
 
 -- ---------------------------------------------------------------------------
+-- v1.1.0: Price Sources priority list (drag to reorder + enable toggles)
+-- ---------------------------------------------------------------------------
+local PS_ROW_H = 22
+local PS_DEFS = {
+	live = { "Live UmbralScan", "Your most recent in-game UmbralScan of the Auction House (used while it is fresher than the Umbral Market snapshot)." },
+	umbral = { "Umbral Market", "The Umbral Market realm snapshot price (umbralmarket.com data bundled with this addon)." },
+	tsm = { "TSM", "TradeSkillMaster minimum buyout (DBMinBuyout), falling back to DBMarket. Skipped when TSM is not loaded." },
+	auctionator = { "Auctionator", "Auctionator's latest scanned price for the item. Skipped when Auctionator is not loaded." },
+}
+ST.PRICE_SOURCE_DEFS = PS_DEFS
+
+-- Refresh every price-dependent view after the priority or toggles change.
+function ST:RefreshPriceViews()
+	local function Try(obj, method, ...)
+		if obj and type(obj[method]) == "function" then pcall(obj[method], obj, ...) end
+	end
+	if NS.Engine and NS.Engine.Build then pcall(NS.Engine.Build, NS.Engine) end
+	Try(NS.CraftsTab, "Refresh", true)
+	if NS.CraftsTab and NS.CraftsTab.selected then Try(NS.CraftsTab, "UpdateDetail") end
+	Try(NS.OverviewTab, "Refresh")
+	Try(NS.OverviewTab, "UpdateDetail")
+	Try(NS.FavoritesTab, "Refresh")
+	Try(NS.RaidTab, "Refresh")
+	Try(NS.CraftQueue, "RefreshAll")
+	Try(NS.DashboardTab, "Refresh")
+	Try(NS.ProfessionOverlay, "RefreshProfession")
+	if NS.ItemTooltip then NS.ItemTooltip.cache = nil end
+end
+
+function ST:LayoutPriceRows()
+	if not self.psRows then return end
+	local order = NS.GetPriceSourceOrder and NS.GetPriceSourceOrder() or {}
+	self.psOrder = order
+	for i, key in ipairs(order) do
+		local row = self.psRows[key]
+		if row then
+			row:ClearAllPoints()
+			row:SetPoint("TOPLEFT", self.psAnchor, "TOPLEFT", 0, -(i - 1) * PS_ROW_H)
+			row:SetPoint("TOPRIGHT", self.psAnchor, "TOPRIGHT", 0, -(i - 1) * PS_ROW_H)
+			row.orderIndex = i
+			if row.rank then row.rank:SetText("|cff6e6354" .. i .. "|r") end
+		end
+	end
+end
+
+function ST:PriceInsertionSlot()
+	local cy = CursorY()
+	local top = self.psAnchor and self.psAnchor.GetTop and self.psAnchor:GetTop()
+	local n = #(self.psOrder or {})
+	if not cy or not top then return nil end
+	local slot = floor((top - cy) / PS_ROW_H + 0.5) + 1
+	return max(1, min(n + 1, slot))
+end
+
+local function ShowPriceInsertBar(slot)
+	local bar = ST.psInsertBar
+	if not bar then return end
+	if not slot then bar:Hide(); return end
+	bar:ClearAllPoints()
+	bar:SetPoint("TOPLEFT", ST.psAnchor, "TOPLEFT", 0, -(slot - 1) * PS_ROW_H + 1)
+	bar:SetPoint("TOPRIGHT", ST.psAnchor, "TOPRIGHT", 0, -(slot - 1) * PS_ROW_H + 1)
+	bar:Show()
+end
+
+function ST:MovePriceSourceToSlot(key, slot)
+	local order = NS.GetPriceSourceOrder()
+	local from
+	for i, k in ipairs(order) do if k == key then from = i end end
+	if not from or not slot then return false end
+	local to = slot
+	if from < slot then to = slot - 1 end
+	if to == from then return false end
+	table.remove(order, from)
+	table.insert(order, max(1, min(#order + 1, to)), key)
+	NS.SetSetting("priceSourceOrder", order)
+	return true
+end
+
+function ST:UpdatePriceDrag()
+	local d = self.psDrag
+	if not d or not d.pressed then return end
+	if not d.active then
+		local cy = CursorY()
+		if cy and d.startY and abs(cy - d.startY) >= DRAG_THRESHOLD then
+			d.active = true
+			SetRowHighlight(d.row, true)
+			if d.row.SetAlpha then d.row:SetAlpha(0.85) end
+		elseif not cy and d.forceDrag then
+			d.active = true
+		end
+	end
+	if d.active then
+		d.slot = self:PriceInsertionSlot() or d.slot
+		ShowPriceInsertBar(d.slot)
+	end
+end
+
+function ST:EndPriceDrag()
+	local d = self.psDrag
+	if not d then return end
+	local row = d.row
+	local changed = false
+	if d.active and row then
+		local slot = self:PriceInsertionSlot() or d.slot
+		if slot then changed = self:MovePriceSourceToSlot(row.sourceKey, slot) end
+	end
+	if row then
+		SetRowHighlight(row, false)
+		if row.SetAlpha then row:SetAlpha(1) end
+	end
+	if self.psInsertBar then self.psInsertBar:Hide() end
+	self.psDrag = nil
+	if self.psDragDriver then self.psDragDriver:Hide() end
+	self:LayoutPriceRows()
+	self:Refresh()
+	if changed then self:RefreshPriceViews() end
+end
+
+local function MakePriceRow(parent, key)
+	local def = PS_DEFS[key]
+	local row = CreateFrame("Button", nil, parent)
+	row:SetHeight(PS_ROW_H)
+	row:EnableMouse(true)
+	row.sourceKey = key
+
+	local bg = row:CreateTexture(nil, "BACKGROUND")
+	bg:SetAllPoints(row)
+	bg:SetColorTexture(0.95, 0.79, 0.37, 0.16)
+	bg:Hide()
+	row.bg = bg
+	local hover = row:CreateTexture(nil, "BORDER")
+	hover:SetAllPoints(row)
+	hover:SetColorTexture(1, 1, 1, 0.04)
+	hover:Hide()
+	row.hover = hover
+
+	local handle = row:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+	handle:SetPoint("LEFT", row, "LEFT", 2, 0)
+	handle:SetWidth(14)
+	handle:SetText("|cff8f8472::|r")
+	row.handle = handle
+
+	local cb = CreateFrame("CheckButton", nil, row, "UICheckButtonTemplate")
+	cb:SetSize(22, 22)
+	cb:SetPoint("LEFT", row, "LEFT", 18, 0)
+	local fs = cb:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+	fs:SetPoint("LEFT", cb, "RIGHT", 3, 0)
+	fs:SetWidth(104)
+	fs:SetJustifyH("LEFT")
+	if fs.SetWordWrap then fs:SetWordWrap(false) end
+	fs:SetText(def[1])
+	fs:SetTextColor(unpack(C.text))
+	cb.label = fs
+	cb.sourceKey = key
+	cb:SetScript("OnClick", function(self)
+		NS.SetPriceSourceEnabled(key, self:GetChecked() and true or false)
+		ST:Refresh()
+		ST:RefreshPriceViews()
+	end)
+	row.check = cb
+
+	local status = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+	status:SetPoint("RIGHT", row, "RIGHT", -2, 0)
+	status:SetJustifyH("RIGHT")
+	row.status = status
+
+	local function ShowTip(owner)
+		if not GameTooltip then return end
+		GameTooltip:SetOwner(owner, "ANCHOR_RIGHT")
+		GameTooltip:SetText(def[1], 0.95, 0.79, 0.37)
+		GameTooltip:AddLine(def[2], 0.8, 0.75, 0.65, true)
+		GameTooltip:AddLine("Drag the row to change its priority. Uncheck to skip this source.", 0.6, 0.55, 0.45, true)
+		GameTooltip:Show()
+	end
+	local function HideTip() if GameTooltip then GameTooltip:Hide() end end
+	cb:SetScript("OnEnter", function(self) fs:SetTextColor(unpack(C.gold)); ShowTip(row) end)
+	cb:SetScript("OnLeave", function() ST:Refresh(); HideTip() end)
+	row:SetScript("OnMouseDown", function(self, button)
+		if button and button ~= "LeftButton" then return end
+		ST.psDrag = { pressed = true, row = self, startY = CursorY() }
+		if ST.psDragDriver then ST.psDragDriver:Show() end
+	end)
+	row:SetScript("OnMouseUp", function() if ST.psDrag then ST:EndPriceDrag() end end)
+	row:SetScript("OnEnter", function() hover:Show(); ShowTip(row) end)
+	row:SetScript("OnLeave", function() hover:Hide(); HideTip() end)
+	return row
+end
+
+function ST:BuildPriceSources(pcol)
+	local head = pcol:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+	head:SetTextColor(unpack(C.bronze))
+	head:SetText("Price Sources")
+	self.psLabel = head
+	local hint = pcol:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+	hint:SetPoint("LEFT", head, "RIGHT", 8, 0)
+	hint:SetTextColor(unpack(C.textMuted or C.bronze))
+	hint:SetText("Drag to reorder")
+	self.psHint = hint
+	local anchor = CreateFrame("Frame", nil, pcol)
+	anchor:SetHeight(PS_ROW_H * 4)
+	self.psAnchor = anchor
+	self.psRows = {}
+	for key in pairs(PS_DEFS) do self.psRows[key] = MakePriceRow(anchor, key) end
+	local bar = anchor:CreateTexture(nil, "OVERLAY")
+	bar:SetHeight(2)
+	bar:SetColorTexture(0.95, 0.79, 0.37, 0.95)
+	bar:Hide()
+	self.psInsertBar = bar
+	local driver = CreateFrame("Frame", nil, self.frame)
+	driver:Hide()
+	driver:SetScript("OnUpdate", function()
+		local d = ST.psDrag
+		if not d then driver:Hide(); return end
+		if type(IsMouseButtonDown) == "function" then
+			local ok, down = pcall(IsMouseButtonDown, "LeftButton")
+			if ok and down == false then ST:EndPriceDrag(); return end
+		end
+		ST:UpdatePriceDrag()
+	end)
+	self.psDragDriver = driver
+	self:LayoutPriceRows()
+end
+
+function ST:RefreshPriceSources()
+	if not self.psRows then return end
+	for key, row in pairs(self.psRows) do
+		local on = NS.GetPriceSourceEnabled(key)
+		row.check:SetChecked(on)
+		row.check.label:SetTextColor(unpack(on and C.text or (C.textMuted or C.bronze)))
+		row.handle:SetText(on and "|cff8f8472::|r" or "|cff5a5246::|r")
+		local txt
+		if key == "live" then
+			txt = "|cff8f8472Live|r"
+		elseif NS.IsPriceSourceAvailable and NS.IsPriceSourceAvailable(key) then
+			txt = "|cff8fd494Loaded|r"
+		elseif key == "umbral" then
+			txt = "|cff8f8472Snapshot|r"
+		else
+			txt = "|cff6e6354Not installed|r"
+		end
+		row.status:SetText(txt)
+	end
+	if not self.psDrag then self:LayoutPriceRows() end
+end
+
+-- ---------------------------------------------------------------------------
 -- Build
 -- ---------------------------------------------------------------------------
 function ST:Create(parent)
@@ -533,6 +795,8 @@ function ST:Create(parent)
 	note:Hide()
 	self.previewNote = note
 
+	self:BuildPriceSources(pcol)
+
 	-- Dashboard & QoL card (compact vertical rhythm so all toggles + reset buttons fit at 880x560)
 	self.cbDash = MakeCheck(right, "Open to Dashboard tab on launch", "openToDashboard")
 	self.cbDash:SetPoint("TOPLEFT", right, "TOPLEFT", 14, -40)
@@ -600,6 +864,8 @@ function ST:Create(parent)
 		if NS.DashboardTab and NS.DashboardTab.frame and NS.DashboardTab.SetChartMode then
 			pcall(NS.DashboardTab.SetChartMode, NS.DashboardTab, "clean")
 		end
+		ST:LayoutPriceRows()
+		ST:RefreshPriceViews()
 		if NS.Print then NS.Print("Settings reset to defaults.") end
 	end)
 	self.btnResetSettings:SetPoint("BOTTOMLEFT", right, "BOTTOMLEFT", 16, 16)
@@ -675,4 +941,6 @@ function ST:Refresh()
 	self.modeBars:SetActive(mode == "bars")
 	if not self.drag then self:LayoutRows() end
 	self:UpdatePreview()
+	self:RefreshPriceSources()
+	self:LayoutPriceSources()
 end

@@ -355,22 +355,51 @@ function S.CreateDetailChart(parent)
 		local spacing = (#gaps > 0) and gaps[max(1, floor(#gaps / 2))] or (pw / max(1, n))
 		local bw = max(2, min(18, floor(spacing * 0.62)))
 		local maxH = ph * self.VOL_FRAC
-		local col = self.volColor
+		-- Collect bars with positive qty so each bar clamps against its neighbors
+		-- (prevents translucent bars from overlapping when points are closer than bw, e.g. near Now).
+		local items = {}
 		for i = 1, n do
 			local q = pts[i].q
 			if type(q) == "number" and q > 0 then
-				local b = GetVolBar(i)
-				local h = max(1, (q / maxQ) * maxH)
-				local x = X(i) - bw / 2
-				if x < 0 then x = 0 end
-				if x + bw > pw then x = pw - bw end
+				items[#items + 1] = { i = i, q = q, cx = X(i) }
+			end
+		end
+		local col = self.volColor
+		local m = #items
+		local prevRight = -1
+		for k = 1, m do
+			local it = items[k]
+			local x1 = max(0, it.cx - bw / 2)
+			local x2 = min(pw, it.cx + bw / 2)
+			if k > 1 then
+				local distL = it.cx - items[k - 1].cx
+				local padL = (distL >= 6) and 1 or 0.5
+				local limL = (items[k - 1].cx + it.cx) / 2 + padL
+				if x1 < limL then x1 = limL end
+			end
+			if k < m then
+				local distR = items[k + 1].cx - it.cx
+				local padR = (distR >= 6) and 1 or 0.5
+				local limR = (it.cx + items[k + 1].cx) / 2 - padR
+				if x2 > limR then x2 = limR end
+			end
+			if prevRight >= 0 and x1 < prevRight + 0.5 then
+				x1 = prevRight + 0.5
+			end
+			local w = x2 - x1
+			if w >= 1 then
+				local b = GetVolBar(it.i)
+				local h = max(1, (it.q / maxQ) * maxH)
 				b:ClearAllPoints()
-				b:SetPoint("BOTTOMLEFT", self.plot, "BOTTOMLEFT", x, 0)
-				b:SetSize(bw, h)
+				b:SetPoint("BOTTOMLEFT", self.plot, "BOTTOMLEFT", x1, 0)
+				b:SetSize(w, h)
 				b:SetColorTexture(col[1], col[2], col[3], self.VOL_ALPHA)
 				b._alpha = self.VOL_ALPHA
-				b._q = q
+				b._q = it.q
+				b._x1 = x1
+				b._x2 = x2
 				b:Show()
+				prevRight = x2
 			end
 		end
 		self.hasVol = true

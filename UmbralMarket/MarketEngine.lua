@@ -691,6 +691,14 @@ function E:GetRangeSeries(item, rangeId)
 end
 
 function E:GetRaidItemPrice(itemId)
+	-- v1.1.0: follows the Settings > Price Sources priority (default: live UmbralScan, then snapshot)
+	if NS.GetPreferredPrice then
+		local ok, p = pcall(NS.GetPreferredPrice, itemId)
+		if ok then
+			if type(p) == "number" and p > 0 then return p end
+			if NS.IsDefaultPriceSources and not NS.IsDefaultPriceSources() then return nil end
+		end
+	end
 	-- v1.1.0: fresh UmbralScan live price wins over the snapshot
 	if NS.GetLivePrice then
 		local ok, lp = pcall(NS.GetLivePrice, itemId)

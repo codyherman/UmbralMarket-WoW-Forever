@@ -1,7 +1,7 @@
 -- Core namespace, Umbral Market bronze-and-gold palette, formatters, SavedVariables, and slash commands.
 local ADDON_NAME, NS = ...
 NS.name = ADDON_NAME
-NS.version = "1.1.0"
+NS.version = "1.1.1"
 
 local floor, abs, max, min = math.floor, math.abs, math.max, math.min
 
@@ -538,6 +538,9 @@ NS.SETTING_DEFAULTS = {
 	showProfitMarginPct = true,
 	-- v1.1.0: order of the Umbral Market lines in item tooltips (drag to reorder in Settings)
 	tooltipOrder = { "price", "avg7d", "sold", "myAvgSale", "myAvgBuy", "onHand", "craftProfit", "vendorBuy" },
+	-- v1.1.0: price source priority (drag to reorder in Settings) + per-source on/off toggles
+	priceSourceOrder = { "live", "umbral", "tsm", "auctionator" },
+	priceSourceEnabled = { live = true, umbral = true, tsm = true, auctionator = true },
 }
 NS.DEFAULT_SETTINGS = NS.SETTING_DEFAULTS
 
@@ -551,7 +554,9 @@ end
 local function CopyDefault(v)
 	if type(v) ~= "table" then return v end
 	local out = {}
-	for i, x in ipairs(v) do out[i] = x end
+	for k, x in pairs(v) do
+		if type(x) == "table" then out[k] = CopyDefault(x) else out[k] = x end
+	end
 	return out
 end
 
@@ -577,6 +582,151 @@ function NS.NormalizeTooltipOrder(list)
 	return out
 end
 
+-- Clean copy of the price source order (same rules as NormalizeTooltipOrder).
+function NS.NormalizePriceSourceOrder(list)
+	local def = NS.SETTING_DEFAULTS.priceSourceOrder
+	local known = {}
+	for _, k in ipairs(def) do known[k] = true end
+	local out, seen = {}, {}
+	if type(list) == "table" then
+		for i = 1, #list do
+			local k = list[i]
+			if type(k) == "string" and known[k] and not seen[k] then
+				seen[k] = true
+				out[#out + 1] = k
+			end
+		end
+	end
+	for _, k in ipairs(def) do
+		if not seen[k] then out[#out + 1] = k end
+	end
+	return out
+end
+
+function NS.GetPriceSourceOrder()
+	return NS.NormalizePriceSourceOrder(SettingsTable().priceSourceOrder)
+end
+
+-- Clean copy of the per-source enabled map (missing keys default to enabled).
+function NS.NormalizePriceSourceEnabled(map)
+	local out = {}
+	for _, k in ipairs(NS.SETTING_DEFAULTS.priceSourceOrder) do
+		local v = nil
+		if type(map) == "table" then v = map[k] end
+		out[k] = (v == nil) and true or (v and true or false)
+	end
+	return out
+end
+
+function NS.GetPriceSourceEnabled(key)
+	if type(key) ~= "string" then return false end
+	local def = NS.SETTING_DEFAULTS.priceSourceEnabled[key]
+	if def == nil then return false end
+	local en = SettingsTable().priceSourceEnabled
+	if type(en) == "table" and en[key] ~= nil then return en[key] and true or false end
+	return def and true or false
+end
+
+function NS.SetPriceSourceEnabled(key, on)
+	if NS.SETTING_DEFAULTS.priceSourceEnabled[key] == nil then return end
+	local st = SettingsTable()
+	st.priceSourceEnabled = NS.NormalizePriceSourceEnabled(st.priceSourceEnabled)
+	st.priceSourceEnabled[key] = on and true or false
+end
+
+NS.PRICE_SOURCE_LABELS = { live = "Live UmbralScan", umbral = "Umbral Market", tsm = "TSM", auctionator = "Auctionator" }
+
+-- True when the source's addon API is available right now (live/umbral are always available).
+function NS.IsPriceSourceAvailable(key)
+	if key == "tsm" then
+		local api = rawget(_G, "TSM_API")
+		return type(api) == "table" and type(api.GetCustomPriceValue) == "function"
+	end
+	if key == "auctionator" then
+		local a = rawget(_G, "Auctionator")
+		return type(a) == "table" and type(a.API) == "table" and type(a.API.v1) == "table"
+			and type(a.API.v1.GetAuctionPriceByItemID) == "function"
+	end
+	return key == "live" or key == "umbral"
+end
+
+local function Positive(v)
+	v = tonumber(v)
+	if v and v > 0 then return v end
+	return nil
+end
+
+local function SourcePrice(key, itemId, fallbackUmbralPrice)
+	if key == "live" then
+		if not NS.GetLivePrice then return nil end
+		local ok, lp, qty, age = pcall(NS.GetLivePrice, itemId)
+		lp = ok and Positive(lp) or nil
+		if lp then return lp, { age = age, qty = qty, label = NS.PRICE_SOURCE_LABELS.live } end
+	elseif key == "umbral" then
+		local p = Positive(fallbackUmbralPrice)
+		local E = NS.Engine
+		if not p and E then
+			local it = E.byId and E.byId[itemId]
+			p = it and Positive(it.mkt) or nil
+			if not p and E.raidCost and type(E.raidCost.prices) == "table" then
+				p = Positive(E.raidCost.prices[itemId])
+			end
+		end
+		if p then return p, { label = NS.PRICE_SOURCE_LABELS.umbral } end
+	elseif key == "tsm" then
+		if not NS.IsPriceSourceAvailable("tsm") then return nil end
+		local api = TSM_API
+		local itemString = "i:" .. tostring(itemId)
+		for _, src in ipairs({ "dbminbuyout", "dbmarket" }) do
+			local ok, v = pcall(api.GetCustomPriceValue, src, itemString)
+			v = ok and Positive(v) or nil
+			if v then return v, { tsmSource = src, label = "TSM" } end
+		end
+	elseif key == "auctionator" then
+		if not NS.IsPriceSourceAvailable("auctionator") then return nil end
+		local ok, v = pcall(Auctionator.API.v1.GetAuctionPriceByItemID, "UmbralMarket", itemId)
+		v = ok and Positive(v) or nil
+		if v then return v, { label = "Auctionator" } end
+	end
+	return nil
+end
+
+-- Walks the user's price source priority, skipping disabled sources.
+-- Returns price, sourceKey, sourceMeta (or nil when no enabled source has a price).
+function NS.GetPreferredPrice(itemId, fallbackUmbralPrice)
+	itemId = tonumber(itemId)
+	if not itemId then return nil end
+	for _, key in ipairs(NS.GetPriceSourceOrder()) do
+		if NS.GetPriceSourceEnabled(key) then
+			local p, meta = SourcePrice(key, itemId, fallbackUmbralPrice)
+			if p then return p, key, meta end
+		end
+	end
+	return nil
+end
+-- Display helper for "Price Now" cells: the preferred price. With a custom priority and no
+-- price from any enabled source, returns 0 (shown as "-") instead of silently using the snapshot.
+function NS.DisplayPrice(itemId, snapshotPrice)
+	if not NS.GetPreferredPrice then return snapshotPrice end
+	local ok, p = pcall(NS.GetPreferredPrice, itemId, snapshotPrice)
+	if ok and type(p) == "number" and p > 0 then return p end
+	if NS.IsDefaultPriceSources() then return snapshotPrice end
+	return 0
+end
+
+NS.GetItemPrice = NS.GetPreferredPrice
+
+-- True when the default priority + all sources on are active (existing behaviour, fast path).
+function NS.IsDefaultPriceSources()
+	local order = NS.GetPriceSourceOrder()
+	local def = NS.SETTING_DEFAULTS.priceSourceOrder
+	for i = 1, #def do
+		if order[i] ~= def[i] then return false end
+		if not NS.GetPriceSourceEnabled(def[i]) then return false end
+	end
+	return true
+end
+
 function NS.GetTooltipOrder()
 	return NS.NormalizeTooltipOrder(SettingsTable().tooltipOrder)
 end
@@ -586,6 +736,8 @@ function NS.GetSetting(key)
 	local v = st[key]
 	if v == nil then return CopyDefault(NS.SETTING_DEFAULTS[key]) end
 	if key == "tooltipOrder" then return NS.NormalizeTooltipOrder(v) end
+	if key == "priceSourceOrder" then return NS.NormalizePriceSourceOrder(v) end
+	if key == "priceSourceEnabled" then return NS.NormalizePriceSourceEnabled(v) end
 	return v
 end
 
@@ -594,6 +746,14 @@ function NS.SetSetting(key, val)
 	if val == nil then val = NS.SETTING_DEFAULTS[key] end
 	if key == "tooltipOrder" then
 		SettingsTable()[key] = NS.NormalizeTooltipOrder(val)
+		return
+	end
+	if key == "priceSourceOrder" then
+		SettingsTable()[key] = NS.NormalizePriceSourceOrder(val)
+		return
+	end
+	if key == "priceSourceEnabled" then
+		SettingsTable()[key] = NS.NormalizePriceSourceEnabled(val)
 		return
 	end
 	SettingsTable()[key] = val and true or false
@@ -1651,15 +1811,76 @@ local function MultiRealm(index)
 	return n > 1
 end
 
--- "Charm-" -> "Charm"; "Name - Realm" only when saved characters span several realms.
+-- RP full names ("First Surname"): look for a known "First ..." name in the saved gold data.
+local function FullNameFromGoldData(first)
+	if type(first) ~= "string" or first == "" or first:find(" ") then return nil end
+	local prefix = first .. " "
+	local found
+	local function Scan(tbl)
+		if type(tbl) ~= "table" then return end
+		for k in pairs(tbl) do
+			if type(k) == "string" then
+				local kn = k:match("^([^%-]+)") or k
+				if kn:sub(1, #prefix) == prefix and (not found or kn < found) then found = kn end
+			end
+		end
+	end
+	local db = NS.db
+	local gt = type(db) == "table" and db.goldTracker or nil
+	if type(gt) == "table" then Scan(gt.charGold); Scan(gt.goldLog); Scan(gt.charClass) end
+	local tsm = rawget(_G, "TradeSkillMasterDB")
+	if type(tsm) == "table" then
+		for realmKey, rd in pairs(tsm) do
+			if type(rd) == "table" and (realmKey == "r" or tostring(realmKey):sub(1, 2) == "r@") then
+				Scan(rd.goldLog)
+			end
+		end
+		local pf = tsm.p
+		if type(pf) == "table" then
+			for k, pd in pairs(pf) do
+				if type(pd) == "table" and type(k) == "string" and k:sub(1, 2) == "p@" then
+					local nm = k:match("^p@.-@(.+)$")
+					if nm and nm:sub(1, #prefix) == prefix and (not found or nm < found) then found = nm end
+				end
+			end
+		end
+	end
+	return found
+end
+
+-- Full "First Surname" for a character when known: stored fullName, the live client surname
+-- (current character only), or a matching full name from saved gold / TSM data.
+local function FullCharName(charKey, c, index, cur)
+	local st = c and c.store
+	if st and type(st.fullName) == "string" and st.fullName:find(" ") then return st.fullName end
+	local first = (st and type(st.name) == "string" and st.name ~= "" and st.name) or (SplitCharKey(charKey))
+	first = tostring(first or ""):gsub("%-+$", "")
+	if charKey == cur then
+		for _, fn in ipairs({ UnitNameUnmodified, UnitName }) do
+			if type(fn) == "function" then
+				local ok, f, surname = pcall(fn, "player")
+				if ok and type(f) == "string" and f ~= "" and type(surname) == "string" and surname ~= "" then
+					return f .. " " .. surname
+				end
+			end
+		end
+	end
+	return FullNameFromGoldData(first)
+end
+
+-- "Charm-" -> "Charm Trout" when the surname is known; "Name - Realm" only when saved characters span several realms.
 function NS.FormatCharName(charKey, multiRealm)
-	local index = CharIndex()
+	local index, cur = CharIndex()
 	if multiRealm == nil then multiRealm = MultiRealm(index) end
 	local c = index[charKey]
 	local name, realm = SplitCharKey(charKey)
 	if c and c.store and type(c.store.name) == "string" and c.store.name ~= "" then name = c.store.name end
 	if c and c.store and type(c.store.realm) == "string" and c.store.realm ~= "" then realm = c.store.realm end
 	name = name:gsub("%-+$", ""):gsub("^%s+", ""):gsub("%s+$", "")
+	if not name:find(" ") then
+		local full = FullCharName(charKey, c, index, cur)
+		if full and full ~= "" then name = full end
+	end
 	if name == "" then name = tostring(charKey or "") end
 	if multiRealm and realm ~= "" and RealmNorm(realm) ~= "" then
 		return name .. " - " .. realm

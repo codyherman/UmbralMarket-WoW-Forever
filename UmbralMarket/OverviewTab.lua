@@ -1969,7 +1969,7 @@ function OV:RenderVisibleRows()
 				row.gpdTxt:SetText(NS.FormatMoney(it.profitPerDay, true) .. "|cff978a73/d|r")
 				row.gpdBar:SetValue(min(1, max(0, (it.profitPerDay or 0) / 150000)), it.profit > 0 and "cheap" or "urgent")
 			else
-				row.priceTxt:SetText(NS.FormatMoney(it.mkt, true))
+				row.priceTxt:SetText(NS.FormatMoney(NS.DisplayPrice and NS.DisplayPrice(it.id, it.mkt) or it.mkt, true))
 				row.weekBadge:SetPct(it.pct)
 				row.gpdTxt:SetText(NS.FormatMoney(it.gpd, true))
 				row.gpdBar:SetValue(it.gpdBar or 0, "gold")
@@ -2275,7 +2275,7 @@ function OV:UpdateDetail()
 
 	local K = self.kpiCells
 	local pctTxt = it.pct and ("  " .. NS.FormatPct(it.pct, true)) or ""
-	K[1].value:SetText(NS.FormatMoney(it.mkt) .. pctTxt)
+	K[1].value:SetText(NS.FormatMoney(NS.DisplayPrice and NS.DisplayPrice(it.id, it.mkt) or it.mkt) .. pctTxt)
 	K[2].value:SetText(NS.FormatMoney(it.weekMed))
 	K[3].value:SetText(string.format("%s  |cff978a73(%d%% sell)|r",
 		(it.spd or 0) >= 100 and NS.FormatInt(it.spd) or string.format("%.1f", it.spd or 0),

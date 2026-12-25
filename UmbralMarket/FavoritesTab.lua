@@ -714,7 +714,7 @@ function FT:RenderVisibleRows()
 			end
 			row.subTxt:SetText(sub)
 			row.typeTxt:SetText(KindLabel(e))
-			row.priceTxt:SetText(NS.FormatMoney(e.mkt, true))
+			row.priceTxt:SetText(NS.FormatMoney(NS.DisplayPrice and NS.DisplayPrice(e.id, e.mkt) or e.mkt, true))
 			row.weekBadge:SetPct(e.pct)
 			row.spark:SetSeries(e.spark7, e.weekMed, e.pct)
 			if e.favKind == "market" then
@@ -822,7 +822,7 @@ function FT:UpdateDetail()
 		self.detSub:SetText((it.catLabel or "") .. "  |  ID " .. tostring(it.id) .. statusStr .. craftStr)
 		K[1].label:SetText("PRICE NOW")
 		local pctTxt = it.pct and ("  " .. NS.FormatPct(it.pct, true)) or ""
-		K[1].value:SetText(NS.FormatMoney(it.mkt) .. pctTxt)
+		K[1].value:SetText(NS.FormatMoney(NS.DisplayPrice and NS.DisplayPrice(it.id, it.mkt) or it.mkt) .. pctTxt)
 		K[2].label:SetText("7-DAY AVG")
 		K[2].value:SetText(NS.FormatMoney(it.weekMed))
 		K[4].label:SetText("GOLD / DAY")

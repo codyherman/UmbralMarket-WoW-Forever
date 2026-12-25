@@ -88,12 +88,21 @@ end
 local function MarketPrice(itemID)
 	itemID = tonumber(itemID)
 	if not itemID then return nil, false end
+	local E = NS.Engine
+	if E and not E.ready and E.Build then pcall(E.Build, E) end
+	-- v1.1.0: Settings > Price Sources priority (default: live UmbralScan, then Umbral Market)
+	if NS.GetPreferredPrice then
+		local it0 = E and E.byId and E.byId[itemID]
+		local ok, p, src = pcall(NS.GetPreferredPrice, itemID, it0 and it0.mkt or nil)
+		if ok then
+			if type(p) == "number" and p > 0 then return p, src == "live" end
+			if NS.IsDefaultPriceSources and not NS.IsDefaultPriceSources() then return nil, false end
+		end
+	end
 	if NS.GetLivePrice then
 		local lp = NS.GetLivePrice(itemID)
 		if lp and lp > 0 then return lp, true end
 	end
-	local E = NS.Engine
-	if E and not E.ready and E.Build then pcall(E.Build, E) end
 	local it = E and E.byId and E.byId[itemID]
 	if it and (it.mkt or 0) > 0 then return it.mkt, false end
 	return nil, false

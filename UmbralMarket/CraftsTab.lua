@@ -438,7 +438,8 @@ function CT:Create(parent)
 
 	self.detIcon = T.CreateItemIcon(detail, 36)
 	-- v1.1.0: ~12px breathing room inside the panel's rounded border (edge art is ~10px)
-	self.detIcon:SetPoint("TOPLEFT", 22, -16)
+	-- 3-row grid: Row 1 header y -12..-48, Row 2 action bar y -62 (26px), divider y -98, Row 3 KPIs y -108
+	self.detIcon:SetPoint("TOPLEFT", 14, -12)
 	local iconBtn = self.detIcon
 	if iconBtn.EnableMouse then iconBtn:EnableMouse(true) end
 	iconBtn:SetScript("OnEnter", function(self)
@@ -453,8 +454,8 @@ function CT:Create(parent)
 
 
 	self.detTitle = detail:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
-	self.detTitle:SetPoint("TOPLEFT", self.detIcon, "TOPRIGHT", 10, 2)
-	self.detTitle:SetWidth(380)
+	self.detTitle:SetPoint("TOPLEFT", self.detIcon, "TOPRIGHT", 10, -2)
+	self.detTitle:SetWidth(186)
 	self.detTitle:SetJustifyH("LEFT")
 	self.detTitle:SetWordWrap(false)
 
@@ -483,10 +484,11 @@ function CT:Create(parent)
 		local it = CT.selected
 		if it and it.id and NS.UI and NS.UI.OpenItemInMarket then NS.UI:OpenItemInMarket(it.id) end
 	end)
-	-- v1.1.0: cute compact mini-graph icon button (38 x 22, exact width of detIcon) under the icon
-	vc:SetWidth(38)
-	vc:SetHeight(22)
-	vc:SetPoint("TOPRIGHT", detail, "TOPLEFT", 440, -52)
+	-- 3-row grid: mini-graph icon button (32 x 26) sits on the right end of the unified action bar,
+	-- right edge flush with the profit pill above it (x = 440).
+	vc:SetWidth(32)
+	vc:SetHeight(26)
+	vc:SetPoint("TOPRIGHT", detail, "TOPLEFT", 440, -62)
 	if vc.text then vc.text:SetText(""); vc.text:Hide() end
 	if vc.SetBackdropBorderColor and C.gold then vc:SetBackdropBorderColor(C.gold[1], C.gold[2], C.gold[3], 0.9) end
 	if vc.SetFrameLevel then vc:SetFrameLevel(detail:GetFrameLevel() + 5) end
@@ -542,24 +544,24 @@ function CT:Create(parent)
 	self.viewChartBtn = vc
 	-- v1.1.0: the compact profit box sits top-right (widest 165px, left edge 440 - 165 = 275);
 	-- keep the title and its star left of x ~265 so long recipe names never run into it.
-	self.detTitle:SetWidth(168)
+	self.detTitle:SetWidth(186)
 
 	self.detSub = detail:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-	self.detSub:SetPoint("TOPLEFT", self.detTitle, "BOTTOMLEFT", 0, -3)
-	self.detSub:SetWidth(196) -- v1.1.0: stays left of the top-right profit box
+	self.detSub:SetPoint("BOTTOMLEFT", self.detIcon, "BOTTOMRIGHT", 10, 2)
+	self.detSub:SetWidth(204) -- stays left of the top-right profit box
 	self.detSub:SetJustifyH("LEFT")
 	if self.detSub.SetWordWrap then self.detSub:SetWordWrap(false) end
 	self.detSub:SetTextColor(unpack(C.textMuted))
 
 	-- v1.1.0 polish: one clean action row [-] [qty] [+] [Queue] [Craft] between the profit banner and KPI strip
 	local qBar = CreateFrame("Frame", nil, detail)
-	qBar:SetPoint("TOPLEFT", detail, "TOPLEFT", 14, -84)
-	qBar:SetSize(426, 22)
+	qBar:SetPoint("TOPLEFT", detail, "TOPLEFT", 14, -62)
+	qBar:SetSize(426, 26)
 	if qBar.SetFrameLevel then qBar:SetFrameLevel(detail:GetFrameLevel() + 5) end
 	self.queueBar = qBar
 
 	local function SmallBtn(label, w, onClick)
-		local b = T.CreatePill(qBar, label, 22, onClick)
+		local b = T.CreatePill(qBar, label, 26, onClick)
 		b:SetWidth(w)
 		return b
 	end
@@ -570,7 +572,7 @@ function CT:Create(parent)
 	self.queueMinus = qMinus
 
 	local qBox = CreateFrame("EditBox", nil, qBar)
-	qBox:SetSize(40, 20)
+	qBox:SetSize(40, 24)
 	qBox:SetPoint("LEFT", qMinus, "RIGHT", 3, 0)
 	qBox:SetAutoFocus(false)
 	if qBox.SetNumeric then qBox:SetNumeric(true) end
@@ -605,7 +607,7 @@ function CT:Create(parent)
 			CT:UpdateQueueBadge()
 		end
 	end)
-	qAdd:SetPoint("LEFT", qPlus, "RIGHT", 6, 0)
+	qAdd:SetPoint("LEFT", qPlus, "RIGHT", 4, 0)
 	if qAdd.SetBackdropBorderColor and C.gold then qAdd:SetBackdropBorderColor(C.gold[1], C.gold[2], C.gold[3], 0.95) end
 	qAdd:SetActive(true)
 	qAdd:SetScript("OnEnter", function(self)
@@ -626,7 +628,7 @@ function CT:Create(parent)
 			CT:UpdateQueueBadge()
 		end
 	end)
-	qQuick:SetPoint("LEFT", qAdd, "RIGHT", 4, 0)
+	qQuick:SetPoint("LEFT", qAdd, "RIGHT", 3, 0)
 	qQuick:SetScript("OnEnter", function(self)
 		if not GameTooltip then return end
 		GameTooltip:SetOwner(self, "ANCHOR_TOP")
@@ -643,7 +645,7 @@ function CT:Create(parent)
 			NS.CraftQueue:CraftSelected(it, CT:GetQueueQtyInput() or 1)
 		end
 	end)
-	qCraft:SetPoint("LEFT", qQuick, "RIGHT", 4, 0)
+	qCraft:SetPoint("LEFT", qQuick, "RIGHT", 3, 0)
 	qCraft:SetScript("OnEnter", function(self)
 		if not GameTooltip then return end
 		local it = CT.selected
@@ -661,9 +663,9 @@ function CT:Create(parent)
 	qCraft:SetScript("OnLeave", function() if GameTooltip then GameTooltip:Hide() end end)
 	self.queueCraftBtn = qCraft
 
-	local qInfo = qBar:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-	qInfo:SetPoint("LEFT", qCraft, "RIGHT", 10, 0)
-	qInfo:SetPoint("RIGHT", qBar, "RIGHT", 0, 0)
+	-- "N craftable" sits just left of the mini-chart button, vertically centered on the same 26px row
+	local qInfo = detail:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+	qInfo:SetPoint("RIGHT", vc, "LEFT", -8, 0)
 	qInfo:SetJustifyH("RIGHT")
 	if qInfo.SetWordWrap then qInfo:SetWordWrap(false) end
 	qInfo:SetText("")
@@ -677,7 +679,7 @@ function CT:Create(parent)
 	local banner = CreateFrame("Button", nil, detail)
 	-- v1.1.0: compact profit box in the top-right corner of the left detail column (where View Chart was)
 	banner:SetPoint("TOPRIGHT", detail, "TOPLEFT", LEFT_R, -12)
-	banner:SetSize(PROFIT_BOX_W, 30)
+	banner:SetSize(PROFIT_BOX_W, 36) -- matches the 36px item icon (top and bottom edges aligned)
 	banner:EnableMouse(true)
 	local bbg = banner:CreateTexture(nil, "BACKGROUND")
 	bbg:SetAllPoints(banner)
@@ -757,7 +759,16 @@ function CT:Create(parent)
 
 	-- KPI strip: MATS COST | SELL (NET) | SOLD / DAY | LISTED
 	local strip = CreateFrame("Frame", nil, detail)
-	strip:SetPoint("TOPLEFT", detail, "TOPLEFT", LEFT_X, -110)
+	strip:SetPoint("TOPLEFT", detail, "TOPLEFT", LEFT_X, -108)
+
+	-- subtle 1px warm bronze hairline between the action bar and the KPI strip
+	local hdiv = detail:CreateTexture(nil, "ARTWORK")
+	hdiv:SetHeight(1)
+	hdiv:SetPoint("TOPLEFT", detail, "TOPLEFT", LEFT_X, -98)
+	hdiv:SetPoint("TOPRIGHT", detail, "TOPLEFT", LEFT_R, -98)
+	hdiv:SetColorTexture(0.79, 0.64, 0.42, 0.18)
+	hdiv:Hide()
+	self.detailDivider = hdiv
 	strip:SetSize(LEFT_R - LEFT_X, 34)
 	self.kpiStrip = strip
 	self.kpiCells = {}
@@ -1961,7 +1972,12 @@ function CT:UpdateQueueBadge()
 	end
 	if self.queueInfo then
 		local cq = it and NS.CraftQueue and NS.CraftQueue.GetCraftableCount and NS.CraftQueue:GetCraftableCount(it) or nil
-		self.queueInfo:SetText(cq and ("|cff8f8472" .. tostring(cq) .. " craftable|r") or "")
+		if cq then
+			local col = (tonumber(cq) or 0) > 0 and "|cff8fd494" or "|cff8f8472"
+			self.queueInfo:SetText(col .. tostring(cq) .. " craftable|r")
+		else
+			self.queueInfo:SetText("")
+		end
 	end
 end
 
@@ -1993,6 +2009,8 @@ function CT:UpdateDetail()
 	for _, mb in ipairs(self.matBtns) do mb.mat = nil; mb:Hide() end
 	if self.viewChartBtn then self.viewChartBtn:SetShown(it ~= nil and it.id ~= nil) end
 	if self.queueBar then self.queueBar:SetShown(it ~= nil and it.id ~= nil) end
+	if self.queueInfo then self.queueInfo:SetShown(it ~= nil and it.id ~= nil) end
+	if self.detailDivider then self.detailDivider:SetShown(it ~= nil) end
 	if self.queueQtyBox and it ~= self.qtyInputFor then
 		self.qtyInputFor = it
 		self:SetQueueQtyInput(1)
@@ -2379,6 +2397,10 @@ function CT:UpdateSourcePanel()
 		local rit = FindRecipeItem(it)
 		if rit then
 			local price = rit.mkt or rit.minp
+			if NS.GetPreferredPrice and NS.IsDefaultPriceSources and not NS.IsDefaultPriceSources() then
+				local ok, p = pcall(NS.GetPreferredPrice, rit.id, rit.mkt)
+				price = (ok and type(p) == "number" and p > 0) and p or nil
+			end
 			self.srcItem:SetText("|cff978a73Recipe item:|r " .. NS.QualityName(rit.name, rit.q) .. "  |cff978a73AH:|r " .. ((price and price > 0) and NS.FormatMoney(price, true) or "|cff6e6354--|r"))
 			self.srcItemBtn.itemID = rit.id; self.srcItemBtn.itemName = rit.name
 			self.srcItemBtn:Show()
@@ -2419,7 +2441,7 @@ CT.ClassColored = ClassColored
 
 local TOON_ROW_H = 22
 local TOON_MAX_VISIBLE = 10
-local TOON_MENU_W = 270
+local TOON_MENU_W = 300 -- fits "First Surname" RP names plus professions
 
 function CT:GetToonButtonLabel()
 	if not NS.GetKnownCharacters then return "Toons: -  v" end
@@ -2444,8 +2466,9 @@ function CT:UpdateToonButton()
 	local b = self.toonBtn
 	if not b then return end
 	b.text:SetText(self:GetToonButtonLabel())
+	-- sizes to fit multi-word RP names ("Toons: Charm Trout  v") without clipping
 	local w = max(96, (b.text:GetStringWidth() or 70) + 22)
-	b:SetWidth(min(w, 190))
+	b:SetWidth(min(w, 280))
 	b:SetActive(self.toonMenu and self.toonMenu:IsShown() or false)
 end
 
@@ -2809,8 +2832,17 @@ local VENDOR_FIELDS = { "matsCost", "sellTotal", "profit", "profitPerDay", "marg
 -- beats AH after the 5% cut. Base (AH) values are kept on the row and restored when turned OFF.
 function CT:ApplyVendorNet(rows, on)
 	local hasLive = NS.GetLivePrice and (NS.UmbralScan and NS.UmbralScan:GetLastScan() or 0) > 0
+	-- v1.1.0: Price Sources priority. With the default order this is exactly the old live/snapshot logic.
+	local pref = NS.GetPreferredPrice
+	local custom = pref ~= nil and NS.IsDefaultPriceSources ~= nil and not NS.IsDefaultPriceSources()
+	local function PrefAH(id, base)
+		if not pref or not id then return nil end
+		local ok, p = pcall(pref, id, base)
+		if ok and type(p) == "number" and p > 0 then return p end
+		return nil
+	end
 	for _, r in ipairs(rows or {}) do
-		if on or hasLive then
+		if on or hasLive or custom then
 			if not r._ahBase then
 				local base = { mats = {} }
 				for _, k in ipairs(VENDOR_FIELDS) do base[k] = r[k] end
@@ -2823,6 +2855,7 @@ function CT:ApplyVendorNet(rows, on)
 				local bm = base.mats[i] or { unit = m.unit, total = m.total }
 				local lp = hasLive and NS.GetLivePrice(m.id) or nil
 				local ah = (lp and lp > 0) and lp or (bm.unit or 0)
+				if custom then ah = PrefAH(m.id, bm.unit) or 0 end
 				local unit, fromVendor = ah, false
 				if on then
 					local vb = NS.GetVendorBuyPrice and NS.GetVendorBuyPrice(m.id) or nil
@@ -2836,6 +2869,10 @@ function CT:ApplyVendorNet(rows, on)
 			local qty = r.craftQty or 1
 			local liveSell = (hasLive and r.id) and NS.GetLivePrice(r.id) or nil
 			local ahSellTotal = (liveSell and liveSell > 0) and (liveSell * qty) or base.sellTotal
+			if custom and r.id then
+				local ps = PrefAH(r.id, (base.sellTotal and base.sellTotal > 0) and (base.sellTotal / qty) or nil)
+				ahSellTotal = ps and (ps * qty) or nil
+			end
 			local ahNet = ahSellTotal and ahSellTotal * 0.95 or nil
 			local revenue, soldToVendor = ahNet, false
 			if on then
