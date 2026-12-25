@@ -806,6 +806,108 @@ function GT:EnsureLoaded()
 		end
 	end
 
+	-- 3b. Canonicalize short RP names for EVERY character, not only the logged-in one.
+	-- WoW Forever UnitName("player") can be just "Charm", so native snapshots may be stored
+	-- under the short name while TSM stores "Charm Trout". If the player is currently on an
+	-- alt, the logged-in cleanup never sees that phantom, and All Characters would treat
+	-- "Charm" as a separate character. Merge a short key into the full name when the match
+	-- is unique, or when balances identify one candidate.
+	do
+		local names = {}
+		for name in pairs(cache.charGold) do names[name] = true end
+		for name in pairs(cache.goldLogs) do names[name] = true end
+		for name in pairs(native.charGold) do names[name] = true end
+		for name in pairs(native.goldLog) do names[name] = true end
+		local shorts = {}
+		for name in pairs(names) do
+			if type(name) == "string" and name ~= "" and not name:find(" ") then
+				shorts[#shorts + 1] = name
+			end
+		end
+		table.sort(shorts)
+		for _, raw in ipairs(shorts) do
+			local prefix = raw .. " "
+			local cands = {}
+			for name in pairs(names) do
+				if type(name) == "string" and name ~= raw and name:sub(1, #prefix) == prefix then
+					cands[#cands + 1] = name
+				end
+			end
+			local canon
+			if #cands == 1 then
+				canon = cands[1]
+			elseif #cands > 1 then
+				local rawMoney = cache.charGold[raw]
+				if rawMoney == nil and type(native.charGold) == "table" then rawMoney = native.charGold[raw] end
+				local best, bestDiff
+				if type(rawMoney) == "number" then
+					for _, name in ipairs(cands) do
+						local m = cache.charGold[name]
+						if type(m) == "number" then
+							local diff = abs(m - rawMoney)
+							if not best or diff < bestDiff then best, bestDiff = name, diff end
+						end
+					end
+				end
+				-- Only merge when the balance clearly identifies one character.
+				if best and bestDiff <= 10000 then canon = best end
+				if not canon then
+					-- Fall back to gold-log agreement: the short key belongs to the full name
+					-- whose recorded balances match it at the same minutes.
+					local rawLog = cache.goldLogs[raw]
+					if type(rawLog) == "table" and #rawLog > 0 then
+						local bestScore, second = 0, 0
+						local bestName
+						for _, name in ipairs(cands) do
+							local log = cache.goldLogs[name]
+							local score = 0
+							if type(log) == "table" then
+								local byMin = {}
+								for i = 1, #log do byMin[floor(log[i].t / 60)] = log[i].v end
+								for i = 1, #rawLog do
+									local v = byMin[floor(rawLog[i].t / 60)]
+									if v ~= nil and abs(v - rawLog[i].v) <= 10000 then score = score + 1 end
+								end
+							end
+							if score > bestScore then
+								second = bestScore
+								bestScore = score
+								bestName = name
+							elseif score > second then
+								second = score
+							end
+						end
+						if bestName and bestScore >= 1 and bestScore > second then canon = bestName end
+					end
+				end
+			end
+			if canon then
+				CleanPhantomName(native, raw, canon)
+				-- merge any cache-only short log that was not in native
+				if cache.goldLogs[raw] then
+					local dst = cache.goldLogs[canon] or {}
+					for i = 1, #cache.goldLogs[raw] do dst[#dst + 1] = cache.goldLogs[raw][i] end
+					cache.goldLogs[canon] = dst
+					cache.goldLogs[raw] = nil
+				end
+				if cache.charGold[canon] == nil and cache.charGold[raw] ~= nil then
+					cache.charGold[canon] = cache.charGold[raw]
+				end
+				cache.charGold[raw] = nil
+				if cache.charClass[canon] == nil and cache.charClass[raw] ~= nil then
+					cache.charClass[canon] = cache.charClass[raw]
+				end
+				cache.charClass[raw] = nil
+				names[raw] = nil
+				for _, list in ipairs({ cache.sales, cache.buys, cache.cancelled, cache.expired }) do
+					for i = 1, #list do
+						if list[i].char == raw then list[i].char = canon end
+					end
+				end
+			end
+		end
+	end
+
 	-- 4. Dedupe & sort each character's goldLog and ensure charGold exists for every character in goldLogs
 	for charName, pts in pairs(cache.goldLogs) do
 		pts = DedupeAndSortLog(pts)
@@ -1094,6 +1196,43 @@ local function BuildFullGoldSeries(charFilter, now)
 	if now > 0 and (#pts == 0 or pts[#pts].t < now - 60 or pts[#pts].v ~= currentTotal) then
 		pts[#pts + 1] = { t = now, v = currentTotal }
 	end
+
+	-- All Characters: brief intra-day crashes that recover are usually gold that left one
+	-- wallet before the receiving alt (or the same wallet, after a buy/sell cycle) was
+	-- snapshotted again. They are not the account trend that Clean's daily close shows.
+	-- Lift a point only when both the preceding and following day are clearly higher,
+	-- so a sustained drop (gold actually spent and still gone) stays.
+	if #selectedChars > 1 and #pts > 2 then
+		local W = 24 * 3600
+		local function MedianRange(a, b)
+			local vals = {}
+			for k = a, b do vals[#vals + 1] = pts[k].v end
+			if #vals == 0 then return nil end
+			table.sort(vals)
+			return vals[floor((#vals + 1) / 2)]
+		end
+		local lifted = {}
+		for i = 1, #pts do lifted[i] = pts[i].v end
+		for i = 2, #pts - 1 do
+			local t = pts[i].t
+			local a = i - 1
+			while a > 1 and pts[a - 1].t >= t - W do a = a - 1 end
+			if pts[a].t < t - W then a = a + 1 end
+			local b = i + 1
+			while b < #pts and pts[b + 1].t <= t + W do b = b + 1 end
+			if b <= #pts and pts[b].t > t + W then b = b - 1 end
+			local pm = (a <= i - 1) and MedianRange(a, i - 1) or nil
+			local fm = (b >= i + 1) and MedianRange(i + 1, b) or nil
+			if pm and fm then
+				local floorV = min(pm, fm)
+				if pts[i].v < floorV * 0.7 and (floorV - pts[i].v) >= 20000 then
+					lifted[i] = floorV
+				end
+			end
+		end
+		for i = 1, #pts do pts[i].v = lifted[i] end
+	end
+
 	return pts, currentTotal
 end
 

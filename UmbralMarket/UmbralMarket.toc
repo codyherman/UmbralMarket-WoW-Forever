@@ -2,7 +2,7 @@
 ## Title: |cfff3c95fUmbral|r Market
 ## Notes: In-game WoW Forever Auction House market dashboard (US Roleplay PvP - Alliance): Player Gold dashboard, 7-day week-mark dips & spikes, bubble scatter chart, selling-out alerts, cooldown profits, and raid consumable calculator. Data by Umbral Market (umbralmarket.com/forever).
 ## Author: UmbralMarket
-## Version: 1.1.1
+## Version: 1.1.2
 ## IconTexture: Interface\Icons\INV_Misc_Coin_02
 ## SavedVariables: UmbralMarketDB
 ## OptionalDeps: TradeSkillMaster

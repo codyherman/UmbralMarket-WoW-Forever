@@ -162,18 +162,21 @@ end
 
 -- Plain money text without FormatMoney's own color codes (so it can be tinted green/red).
 local function PlainMoney(copper)
-	if not copper or copper == 0 then return "0c" end
+	local cg = (NS.COIN_ICON and NS.COIN_ICON.g) or "g"
+	local cs = (NS.COIN_ICON and NS.COIN_ICON.s) or "s"
+	local cc = (NS.COIN_ICON and NS.COIN_ICON.c) or "c"
+	if not copper or copper == 0 then return "0" .. cc end
 	local neg = copper < 0
 	local v = floor(abs(copper) + 0.5)
 	local g = floor(v / 10000)
 	local sv = floor((v % 10000) / 100)
 	local c = v % 100
 	local out
-	if g >= 1000 then out = string.format("%.1fkg", g / 1000)
-	elseif g >= 100 then out = string.format("%dg", g)
-	elseif g >= 1 then out = sv > 0 and string.format("%dg %02ds", g, sv) or string.format("%dg", g)
-	elseif sv >= 1 then out = c > 0 and string.format("%ds %02dc", sv, c) or string.format("%ds", sv)
-	else out = string.format("%dc", c) end
+	if g >= 1000 then out = string.format("%.1fk", g / 1000) .. cg
+	elseif g >= 100 then out = string.format("%d", g) .. cg
+	elseif g >= 1 then out = sv > 0 and (string.format("%d", g) .. cg .. " " .. string.format("%02d", sv) .. cs) or (string.format("%d", g) .. cg)
+	elseif sv >= 1 then out = c > 0 and (string.format("%d", sv) .. cs .. " " .. string.format("%02d", c) .. cc) or (string.format("%d", sv) .. cs)
+	else out = string.format("%d", c) .. cc end
 	return (neg and "-" or "") .. out
 end
 
@@ -261,12 +264,13 @@ CT.HEADER_TIPS = HEADER_TIPS
 local function ShowHeaderTip(self)
 	local tip = HEADER_TIPS[self.col.key]
 	if not tip or not GameTooltip then return end
-	GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+	GameTooltip:SetOwner(self, "ANCHOR_TOP")
 	GameTooltip:SetText(tip[1], 0.953, 0.788, 0.373)
 	GameTooltip:AddLine(tip[2], 0.92, 0.89, 0.82, true)
 	if self.col.sort then
 		GameTooltip:AddLine("Click to sort.", 0.6, 0.55, 0.45)
 	end
+	GameTooltip:AddLine("Drag to move. Right-click for columns.", 0.6, 0.55, 0.45)
 	GameTooltip:Show()
 end
 
@@ -354,7 +358,7 @@ function CT:Create(parent)
 	knownBtn:SetPoint("RIGHT", notKnownBtn, "LEFT", -1, 0)
 	local function KnownTip(self, which)
 		if not GameTooltip then return end
-		GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+		GameTooltip:SetOwner(self, "ANCHOR_TOP")
 		if which == "known" then
 			GameTooltip:SetText("Known", 0.953, 0.788, 0.373)
 			GameTooltip:AddLine("Show only recipes this character has learned.", 0.92, 0.89, 0.82, true)
@@ -385,7 +389,7 @@ function CT:Create(parent)
 	filtersBtn:SetPoint("RIGHT", knownBtn, "LEFT", -8, 0)
 	filtersBtn:SetScript("OnEnter", function(self)
 		if not GameTooltip then return end
-		GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+		GameTooltip:SetOwner(self, "ANCHOR_TOP")
 		GameTooltip:SetText("Filters", 0.953, 0.788, 0.373)
 		GameTooltip:AddLine("Sort by profit, show profitable recipes only, price reagents at the vendor when cheaper, or hide recipes that sell less than once a day.", 0.92, 0.89, 0.82, true)
 		GameTooltip:Show()
@@ -405,13 +409,37 @@ function CT:Create(parent)
 	qToggle:SetPoint("RIGHT", filtersBtn, "LEFT", -8, 0)
 	qToggle:SetScript("OnEnter", function(self)
 		if not GameTooltip then return end
-		GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+		GameTooltip:SetOwner(self, "ANCHOR_TOP")
 		GameTooltip:SetText("Craft Queue", 0.95, 0.79, 0.37)
 		GameTooltip:AddLine("Show or hide the Craft Queue panel on the right side of UmbralMarket.", 0.8, 0.75, 0.65, true)
 		GameTooltip:Show()
 	end)
 	qToggle:SetScript("OnLeave", function() if GameTooltip then GameTooltip:Hide() end; CT:UpdateQueueToggle() end)
 	self.queueToggleBtn = qToggle
+
+	-- Columns button: show / hide / reorder the Crafts table columns (also opened by right-clicking any column header)
+	local colBtn = T.CreatePill(bar2, "Columns", 20, function(self)
+		CT:ToggleColumnsMenu(self)
+	end)
+	colBtn:SetWidth(max(64, colBtn:GetWidth() - 6))
+	colBtn:SetPoint("RIGHT", qToggle, "LEFT", -8, 0)
+	colBtn:SetScript("OnEnter", function(self)
+		if not self.active then
+			self:SetBackdropBorderColor(C.bronze[1], C.bronze[2], C.bronze[3], 0.65)
+			self.text:SetTextColor(unpack(C.text))
+		end
+		if not GameTooltip then return end
+		GameTooltip:SetOwner(self, "ANCHOR_TOP")
+		GameTooltip:SetText("Columns", 0.953, 0.788, 0.373)
+		GameTooltip:AddLine("Show, hide, or reorder the table columns.", 0.92, 0.89, 0.82, true)
+		GameTooltip:AddLine("You can also drag a column header to move it, or right-click it.", 0.6, 0.55, 0.45, true)
+		GameTooltip:Show()
+	end)
+	colBtn:SetScript("OnLeave", function(self)
+		self:SetActive(self.active)
+		if GameTooltip then GameTooltip:Hide() end
+	end)
+	self.colBtn = colBtn
 
 	local countLbl = bar2:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
 	countLbl:SetPoint("RIGHT", knownBtn, "LEFT", -12, 0)
@@ -423,7 +451,7 @@ function CT:Create(parent)
 	summary:ClearAllPoints()
 	summary:SetPoint("LEFT", kx + 10, 0)
 	countLbl:ClearAllPoints()
-	countLbl:SetPoint("RIGHT", self.queueToggleBtn or filtersBtn, "LEFT", -12, 0)
+	countLbl:SetPoint("RIGHT", self.colBtn or self.queueToggleBtn or filtersBtn, "LEFT", -12, 0)
 	summary:SetPoint("RIGHT", countLbl, "LEFT", -12, 0)
 
 	-- 3) Bottom detail pane
@@ -1002,6 +1030,7 @@ function CT:Create(parent)
 		hb:SetScript("OnHide", function(self)
 			if GameTooltip and GameTooltip.IsOwned and GameTooltip:IsOwned(self) then GameTooltip:Hide() end
 		end)
+		if hb.RegisterForClicks then hb:RegisterForClicks("LeftButtonUp", "RightButtonUp") end
 		hb:SetScript("OnMouseDown", function(self, btn)
 			if btn and btn ~= "LeftButton" then return end
 			CT.colDrag = { hb = self, key = col.key, startX = CursorX(), active = false }
@@ -1012,7 +1041,11 @@ function CT:Create(parent)
 		end)
 
 		if col.sort then
-			hb:SetScript("OnClick", function()
+			hb:SetScript("OnClick", function(self, button)
+				if button == "RightButton" then
+					CT:ToggleColumnsMenu(self)
+					return
+				end
 				if CT.suppressNextHeaderClick then
 					CT.suppressNextHeaderClick = false
 					return
@@ -1244,11 +1277,20 @@ function CT:SetColumnWidth(key, width)
 	return true
 end
 
+-- `slot` is an insertion slot among the VISIBLE columns (1 = before the first visible column,
+-- #visible + 1 = after the last). Hidden columns keep their saved positions.
 function CT:MoveColumnToSlot(key, slot)
 	local order = self:GetColumnOrder()
 	local from
 	for i, k in ipairs(order) do if k == key then from = i; break end end
 	if not from or not slot then return false end
+	local visIdx = {}
+	for i, k in ipairs(order) do
+		if self:IsColumnVisible(k) then visIdx[#visIdx + 1] = i end
+	end
+	if #visIdx < #order then
+		if slot <= #visIdx then slot = visIdx[slot] else slot = #order + 1 end
+	end
 	local to = slot
 	if from < slot then to = slot - 1 end
 	to = max(1, min(#order, to))
@@ -1287,11 +1329,68 @@ function CT:EndColumnDrag()
 	end
 end
 
+-- Column visibility, saved in NS.db.craftsHiddenCols = { [key] = true }. Any column (Recipe included)
+-- can be hidden as long as at least one column stays visible.
+function CT:GetHiddenColumns()
+	local db = NS.db
+	if type(db) ~= "table" then return {} end
+	local h = db.craftsHiddenCols
+	if type(h) ~= "table" then h = {}; db.craftsHiddenCols = h end
+	for k in pairs(h) do
+		if not COL_BY_KEY[k] or not h[k] then h[k] = nil end
+	end
+	local vis = 0
+	for _, c in ipairs(COLS) do if not h[c.key] then vis = vis + 1 end end
+	if vis == 0 then for k in pairs(h) do h[k] = nil end end -- never leave the table with no columns
+	return h
+end
+
+function CT:IsColumnVisible(key)
+	return not self:GetHiddenColumns()[key]
+end
+
+function CT:CountVisibleColumns()
+	local h, n = self:GetHiddenColumns(), 0
+	for _, c in ipairs(COLS) do if not h[c.key] then n = n + 1 end end
+	return n
+end
+
+function CT:GetVisibleColumnOrder()
+	local out = {}
+	for _, k in ipairs(self:GetColumnOrder()) do
+		if self:IsColumnVisible(k) then out[#out + 1] = k end
+	end
+	return out
+end
+
+-- Returns false (and changes nothing) when hiding would leave zero visible columns.
+function CT:SetColumnVisible(key, visible)
+	if not COL_BY_KEY[key] then return false end
+	local h = self:GetHiddenColumns()
+	if not visible then
+		if not h[key] and self:CountVisibleColumns() <= 1 then return false end
+		h[key] = true
+	else
+		h[key] = nil
+	end
+	self:ApplyColumnLayout()
+	return true
+end
+
+function CT:ApplyColumnLayout()
+	self:LayoutColumns()
+	if self.RenderVisibleRows then self:RenderVisibleRows() end
+	self:RefreshColumnsMenu()
+end
+
 function CT:LayoutColumns()
 	if not self.hdr or not self.colHeaders then return end
 	local totalW = self.hdr:GetWidth()
 	if not totalW or totalW < 300 then return end
-	local order = self:GetColumnOrder()
+	local order = self:GetVisibleColumnOrder()
+	local hidden = self:GetHiddenColumns()
+	local anyHidden = next(hidden) ~= nil
+	local recipeVis = not hidden.recipe
 	local hasCustomW = NS.db and type(NS.db.craftsColWidths) == "table" and next(NS.db.craftsColWidths) ~= nil
 	local fixed = 0
 	for _, key in ipairs(order) do
@@ -1299,7 +1398,7 @@ function CT:LayoutColumns()
 	end
 	local scale = 1
 	local RECIPE_MIN = 170
-	if not hasCustomW and totalW - fixed < RECIPE_MIN then
+	if not hasCustomW and recipeVis and totalW - fixed < RECIPE_MIN then
 		scale = max(0.82, (totalW - RECIPE_MIN) / max(1, fixed))
 	end
 	local widthsByKey = {}
@@ -1314,6 +1413,43 @@ function CT:LayoutColumns()
 			widthsByKey[key] = floor(self:GetColumnWidth(key) * scale + 0.5)
 		end
 	end
+	-- Some columns hidden: fit the remaining visible columns exactly to the table width so there is
+	-- no empty strip on the right and nothing runs past the edge.
+	if anyHidden and #order > 0 then
+		local sum, minSum = 0, 0
+		for _, key in ipairs(order) do
+			sum = sum + widthsByKey[key]
+			minSum = minSum + (COL_BY_KEY[key].minW or 48)
+		end
+		if sum < totalW then
+			if recipeVis and not (hasCustomW and NS.db.craftsColWidths.recipe) then
+				widthsByKey.recipe = widthsByKey.recipe + (totalW - sum)
+			else
+				for _, key in ipairs(order) do
+					widthsByKey[key] = widthsByKey[key] * totalW / sum
+				end
+			end
+		elseif sum > totalW then
+			if minSum < totalW then
+				local excess, slack = sum - totalW, sum - minSum
+				for _, key in ipairs(order) do
+					local m = COL_BY_KEY[key].minW or 48
+					widthsByKey[key] = widthsByKey[key] - excess * max(0, widthsByKey[key] - m) / slack
+				end
+			else
+				for _, key in ipairs(order) do
+					widthsByKey[key] = (COL_BY_KEY[key].minW or 48) * totalW / minSum
+				end
+			end
+		end
+		local rsum, widest = 0, order[1]
+		for _, key in ipairs(order) do
+			widthsByKey[key] = floor(widthsByKey[key] + 0.5)
+			rsum = rsum + widthsByKey[key]
+			if widthsByKey[key] > widthsByKey[widest] then widest = key end
+		end
+		if minSum <= totalW then widthsByKey[widest] = widthsByKey[widest] + (totalW - rsum) end
+	end
 	local x = 0
 	self.colX = {}
 	self.colXByKey = {}
@@ -1326,17 +1462,29 @@ function CT:LayoutColumns()
 			hb:ClearAllPoints()
 			hb:SetPoint("TOPLEFT", x, 0)
 			hb:SetWidth(w)
+			hb:Show()
+			if hb.resizeGrip then hb.resizeGrip:Show() end
 		end
 		local info = { x = x, w = w, key = key }
 		self.colXByKey[key] = info
 		self.orderedColX[oi] = info
 		x = x + w
 	end
+	for _, col in ipairs(COLS) do
+		if hidden[col.key] then
+			local hb = self.colHeadersByKey and self.colHeadersByKey[col.key]
+			if hb then
+				hb:Hide()
+				if hb.resizeGrip then hb.resizeGrip:Hide() end
+			end
+		end
+	end
 	for i, col in ipairs(COLS) do
 		self.colX[i] = self.colXByKey[col.key]
 		widths[i] = self.colX[i] and self.colX[i].w or col.w
 	end
 	self.colWidths = widths
+	self.hiddenCols = hidden
 end
 
 local function SortRows(list, sk, asc)
@@ -1754,8 +1902,13 @@ end
 function CT:PlaceCells(row)
 	local byKey = self.colXByKey
 	if not byKey then return end
+	local hidden = self.hiddenCols or (self.GetHiddenColumns and self:GetHiddenColumns()) or {}
 	local rc = byKey.recipe
-	if rc then
+	local recipeShown = rc ~= nil and not hidden.recipe
+	if row.star then row.star:SetShown(recipeShown) end
+	if row.icon then row.icon:SetShown(recipeShown) end
+	if row.nameTxt then row.nameTxt:SetShown(recipeShown) end
+	if recipeShown then
 		if row.star then
 			row.star:ClearAllPoints()
 			row.star:SetPoint("LEFT", row, "LEFT", rc.x + 4, 0)
@@ -1777,7 +1930,8 @@ function CT:PlaceCells(row)
 	for _, col in ipairs(COLS) do
 		local fs = map[col.key]
 		local c = byKey[col.key]
-		if fs and c then
+		if fs then fs:SetShown(c ~= nil and not hidden[col.key]) end
+		if fs and c and not hidden[col.key] then
 			fs:ClearAllPoints()
 			if col.align == "RIGHT" then
 				fs:SetPoint("RIGHT", row, "LEFT", c.x + c.w - 6, 0)
@@ -1851,6 +2005,8 @@ function CT:RenderVisibleRows()
 			self:PlaceCells(row)
 			self:ApplyRowBg(row)
 			row.star:Update()
+			-- star:Update() may re-show the star; keep it hidden while the Recipe column is hidden
+			if self.hiddenCols and self.hiddenCols.recipe and row.star then row.star:Hide() end
 			row.icon:SetItem(r.icon, r.q)
 			local kstat = NS.IsCraftKnown and NS.IsCraftKnown(r)
 			local kmark = ""
@@ -2714,7 +2870,7 @@ function CT:CreateToonButton()
 			self:SetBackdropBorderColor(C.bronze[1], C.bronze[2], C.bronze[3], 0.65)
 		end
 		if not GameTooltip then return end
-		GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+		GameTooltip:SetOwner(self, "ANCHOR_TOP")
 		GameTooltip:SetText("Toons", 0.953, 0.788, 0.373)
 		GameTooltip:AddLine("Choose which of your characters' known recipes count in Known / Not Known.", 0.92, 0.89, 0.82, true)
 		GameTooltip:AddLine("Each alt is added the first time you log into it with UmbralMarket.", 0.6, 0.55, 0.45, true)
@@ -3162,4 +3318,200 @@ function CT:UpdateProfitPanel(it)
 	end
 	K[3].tipTitle = "Sold / day"
 	K[3].tipLines = { string.format("%.1f sold per day, %d%% sell rate", spd, floor((it.sr or 0) * 100 + 0.5)) }
+end
+
+-- ---------------------------------------------------------------------------
+-- Columns menu (same look as the Auction House Columns menu): checkbox to show/hide,
+-- < > to move, Reset Columns. Opened by the Columns button or right-clicking a header.
+-- ---------------------------------------------------------------------------
+local COLMENU_ROW_H = 24
+
+function CT:CreateColumnsMenu()
+	if self.colMenu then return self.colMenu end
+	local m = T.CreateFrame("Frame", "UmbralMarketCraftColumnsMenu", UIParent)
+	m:SetFrameStrata("DIALOG")
+	m:SetClampedToScreen(true)
+	m:EnableMouse(true)
+	T.SkinPanel(m, true)
+	if m.SetBackdropColor then m:SetBackdropColor(0.067, 0.055, 0.043, 0.99) end
+	if m.SetBackdropBorderColor then m:SetBackdropBorderColor(C.gold[1], C.gold[2], C.gold[3], 0.6) end
+	m:SetWidth(236)
+
+	local title = m:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+	title:SetPoint("TOPLEFT", 12, -10)
+	title:SetText("Columns")
+	title:SetTextColor(unpack(C.gold))
+
+	local hint = m:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+	hint:SetPoint("TOPLEFT", 12, -28)
+	hint:SetText("Check to show. Use < > or drag headers.")
+	hint:SetTextColor(unpack(C.textMuted))
+
+	local close = CreateFrame("Button", nil, m)
+	close:SetSize(18, 18)
+	close:SetPoint("TOPRIGHT", -6, -6)
+	local cx = close:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+	cx:SetPoint("CENTER")
+	cx:SetText("x")
+	cx:SetTextColor(unpack(C.textMuted))
+	close:SetScript("OnClick", function() m:Hide() end)
+	close:SetScript("OnEnter", function() cx:SetTextColor(unpack(C.gold)) end)
+	close:SetScript("OnLeave", function() cx:SetTextColor(unpack(C.textMuted)) end)
+
+	local top = 48
+	m.rows = {}
+	for i = 1, #COLS do
+		local r = CreateFrame("Frame", nil, m)
+		r:SetHeight(COLMENU_ROW_H)
+		r:SetPoint("TOPLEFT", 8, -(top + (i - 1) * COLMENU_ROW_H))
+		r:SetPoint("TOPRIGHT", -8, -(top + (i - 1) * COLMENU_ROW_H))
+		local hl = r:CreateTexture(nil, "BACKGROUND")
+		hl:SetAllPoints()
+		hl:SetColorTexture(1, 1, 1, (i % 2 == 0) and 0.025 or 0)
+
+		local cb = CreateFrame("Button", nil, r)
+		cb:SetSize(16, 16)
+		cb:SetPoint("LEFT", 4, 0)
+		local box = cb:CreateTexture(nil, "ARTWORK")
+		box:SetAllPoints()
+		box:SetColorTexture(C.bronze[1], C.bronze[2], C.bronze[3], 0.55)
+		local inner = cb:CreateTexture(nil, "BORDER")
+		inner:SetPoint("TOPLEFT", 1, -1)
+		inner:SetPoint("BOTTOMRIGHT", -1, 1)
+		inner:SetColorTexture(0.05, 0.04, 0.03, 1)
+		local mark = cb:CreateTexture(nil, "OVERLAY")
+		mark:SetPoint("TOPLEFT", 4, -4)
+		mark:SetPoint("BOTTOMRIGHT", -4, 4)
+		mark:SetColorTexture(C.gold[1], C.gold[2], C.gold[3], 1)
+		cb.mark = mark
+
+		local lbl = r:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+		lbl:SetPoint("LEFT", cb, "RIGHT", 8, 0)
+		lbl:SetTextColor(unpack(C.text))
+		r.label = lbl
+
+		local right = T.CreatePill(r, ">", 18, nil)
+		right:SetWidth(22)
+		right:SetPoint("RIGHT", -4, 0)
+		local left = T.CreatePill(r, "<", 18, nil)
+		left:SetWidth(22)
+		left:SetPoint("RIGHT", right, "LEFT", -4, 0)
+		r.check, r.left, r.right = cb, left, right
+
+		cb:SetScript("OnClick", function()
+			local key = r.key
+			if not key then return end
+			CT:SetColumnVisible(key, not CT:IsColumnVisible(key))
+			CT:RefreshColumnsMenu()
+		end)
+		cb:SetScript("OnEnter", function(self)
+			if not GameTooltip then return end
+			GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+			local key = r.key
+			if key and CT:IsColumnVisible(key) and CT:CountVisibleColumns() <= 1 then
+				GameTooltip:SetText("At least one column must stay shown", 0.953, 0.788, 0.373)
+			else
+				GameTooltip:SetText(key and CT:IsColumnVisible(key) and "Hide this column" or "Show this column", 0.953, 0.788, 0.373)
+			end
+			GameTooltip:Show()
+		end)
+		cb:SetScript("OnLeave", function() if GameTooltip then GameTooltip:Hide() end end)
+		left:SetScript("OnClick", function()
+			if r.key and CT:MoveColumnBy(r.key, -1) then CT:ApplyColumnLayout() end
+		end)
+		right:SetScript("OnClick", function()
+			if r.key and CT:MoveColumnBy(r.key, 1) then CT:ApplyColumnLayout() end
+		end)
+		m.rows[i] = r
+	end
+
+	local resetY = top + #COLS * COLMENU_ROW_H + 8
+	local reset = T.CreatePill(m, "Reset Columns", 22, function()
+		NS.ResetCraftsColumns()
+		CT:ApplyColumnLayout()
+	end)
+	reset:SetPoint("BOTTOMLEFT", 10, 10)
+	reset:SetPoint("BOTTOMRIGHT", -10, 10)
+	m.resetBtn = reset
+	m:SetHeight(resetY + 22 + 10)
+
+	-- close on an outside click (same behavior as the Filters dropdown)
+	m:SetScript("OnUpdate", function(self)
+		if type(IsMouseButtonDown) ~= "function" then return end
+		local down = (IsMouseButtonDown("LeftButton") or IsMouseButtonDown("RightButton")) and true or false
+		if down and not self._wasDown then
+			local overMenu = self.IsMouseOver and self:IsMouseOver()
+			local overBtn = CT.colBtn and CT.colBtn.IsMouseOver and CT.colBtn:IsMouseOver()
+			local overHdr = false
+			for _, hb in ipairs(CT.colHeaders or {}) do
+				if hb.IsMouseOver and hb:IsShown() and hb:IsMouseOver() then overHdr = true; break end
+			end
+			if not overMenu and not overBtn and not overHdr then self:Hide() end
+		end
+		self._wasDown = down
+	end)
+
+	local function closeMenu()
+		if m:IsShown() then m:Hide() end
+		if CT.colBtn then CT.colBtn:SetActive(false) end
+	end
+	if NS.UI and NS.UI.frame then NS.UI.frame:HookScript("OnHide", closeMenu) end
+	if self.frame then self.frame:HookScript("OnHide", closeMenu) end
+	m:HookScript("OnHide", function(self)
+		self._wasDown = nil
+		if CT.colBtn then CT.colBtn:SetActive(false) end
+	end)
+	m:Hide()
+	self.colMenu = m
+	if UISpecialFrames then tinsert(UISpecialFrames, "UmbralMarketCraftColumnsMenu") end
+	return m
+end
+
+-- Moves a column one slot left (-1) or right (+1) in the saved order.
+function CT:MoveColumnBy(key, dir)
+	local order = self:GetColumnOrder()
+	local i
+	for j, k in ipairs(order) do if k == key then i = j; break end end
+	local j = i and (i + (dir < 0 and -1 or 1))
+	if not i or not j or j < 1 or j > #order then return false end
+	order[i], order[j] = order[j], order[i]
+	if NS.db then NS.db.craftsColOrder = order end
+	return true
+end
+
+function CT:RefreshColumnsMenu()
+	local m = self.colMenu
+	if not m then return end
+	local order = self:GetColumnOrder()
+	local nVis = self:CountVisibleColumns()
+	for i, r in ipairs(m.rows) do
+		local key = order[i]
+		r.key = key
+		local col = key and COL_BY_KEY[key]
+		r.label:SetText(col and col.label or "")
+		local vis = key and self:IsColumnVisible(key)
+		r.check.mark:SetShown(vis and true or false)
+		r.check:SetAlpha((vis and nVis <= 1) and 0.45 or 1)
+		if not vis then r.label:SetTextColor(unpack(C.textMuted)) else r.label:SetTextColor(unpack(C.text)) end
+		r.left:SetAlpha(i > 1 and 1 or 0.35)
+		r.right:SetAlpha(i < #order and 1 or 0.35)
+	end
+end
+
+function CT:ToggleColumnsMenu(anchor)
+	local m = self:CreateColumnsMenu()
+	if m:IsShown() then
+		m:Hide()
+		return
+	end
+	if self.filtersMenu and self.filtersMenu:IsShown() then self.filtersMenu:Hide() end
+	m:ClearAllPoints()
+	if anchor and anchor ~= self.colBtn and anchor.GetBottom then
+		m:SetPoint("TOPLEFT", anchor, "BOTTOMLEFT", 0, -4)
+	else
+		m:SetPoint("TOPRIGHT", self.colBtn or self.hdr, "BOTTOMRIGHT", 0, -4)
+	end
+	self:RefreshColumnsMenu()
+	m:Show()
+	if self.colBtn then self.colBtn:SetActive(true) end
 end

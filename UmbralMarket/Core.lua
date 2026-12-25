@@ -1,7 +1,7 @@
 -- Core namespace, Umbral Market bronze-and-gold palette, formatters, SavedVariables, and slash commands.
 local ADDON_NAME, NS = ...
 NS.name = ADDON_NAME
-NS.version = "1.1.1"
+NS.version = "1.1.2"
 
 local floor, abs, max, min = math.floor, math.abs, math.max, math.min
 
@@ -111,8 +111,36 @@ function NS.FormatInt(n)
 	return (n < 0 and "-" or "") .. out
 end
 
--- v1.1.0: full gold / silver / copper readout (shows 0g 00s 00c for an empty purse).
+-- Coin emblems (CraftProfit style): Blizzard's gold / silver / copper icons instead of g / s / c letters.
+-- Size 0 = the font's own height, 2:0 offset, exactly as CraftProfit draws them.
+NS.COIN_ICON = {
+	g = "|TInterface\\MoneyFrame\\UI-GoldIcon:0:0:2:0|t",
+	s = "|TInterface\\MoneyFrame\\UI-SilverIcon:0:0:2:0|t",
+	c = "|TInterface\\MoneyFrame\\UI-CopperIcon:0:0:2:0|t",
+}
+local COIN_G, COIN_S, COIN_C = NS.COIN_ICON.g, NS.COIN_ICON.s, NS.COIN_ICON.c
+
+-- Removes color codes AND coin textures: for width estimates, plain-text logs and comparisons.
+function NS.StripMoneyMarkup(t)
+	t = tostring(t or "")
+	t = t:gsub("|T.-|t", ""):gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")
+	return t
+end
+
+-- v1.1.0: full gold / silver / copper readout (shows 0[g] 00[s] 00[c] for an empty purse).
 function NS.FormatGold(copper)
+	copper = tonumber(copper) or 0
+	local neg = copper < 0
+	local v = floor(math.abs(copper) + 0.5)
+	local g = floor(v / 10000)
+	local sv = floor((v % 10000) / 100)
+	local c = v % 100
+	return string.format("%s|cfff3c95f%s|r%s |cffc9d0d8%02d|r%s |cffdd8f5a%02d|r%s",
+		neg and "|cfff07a62-|r" or "", NS.FormatInt(g), COIN_G, sv, COIN_S, c, COIN_C)
+end
+
+-- Letter form of FormatGold ("182g 21s 98c"), for plain-text output.
+function NS.FormatGoldText(copper)
 	copper = tonumber(copper) or 0
 	local neg = copper < 0
 	local v = floor(math.abs(copper) + 0.5)
@@ -124,6 +152,47 @@ function NS.FormatGold(copper)
 end
 
 function NS.FormatMoney(copper, compact)
+	if not copper or copper == 0 then
+		return "|cff6e6354--|r"
+	end
+	local neg = copper < 0
+	local v = floor(abs(copper) + 0.5)
+	local g = floor(v / 10000)
+	local s = floor((v % 10000) / 100)
+	local c = v % 100
+	local sign = neg and "|cfff07a62-|r" or ""
+	if compact then
+		if g >= 1000 then
+			return string.format("%s|cfff3c95f%.1fk|r%s", sign, g / 1000, COIN_G)
+		elseif g >= 100 then
+			return string.format("%s|cfff3c95f%d|r%s", sign, g, COIN_G)
+		elseif g >= 1 then
+			if s > 0 then
+				return string.format("%s|cfff3c95f%d|r%s |cffc9d0d8%02d|r%s", sign, g, COIN_G, s, COIN_S)
+			end
+			return string.format("%s|cfff3c95f%d|r%s", sign, g, COIN_G)
+		elseif s >= 1 then
+			if c > 0 then
+				return string.format("%s|cffc9d0d8%d|r%s |cffdd8f5a%02d|r%s", sign, s, COIN_S, c, COIN_C)
+			end
+			return string.format("%s|cffc9d0d8%d|r%s", sign, s, COIN_S)
+		else
+			return string.format("%s|cffdd8f5a%d|r%s", sign, c, COIN_C)
+		end
+	end
+	if g >= 10 then
+		return string.format("%s|cfff3c95f%s|r%s |cffc9d0d8%02d|r%s", sign, NS.FormatInt(g), COIN_G, s, COIN_S)
+	elseif g >= 1 then
+		return string.format("%s|cfff3c95f%d|r%s |cffc9d0d8%02d|r%s", sign, g, COIN_G, s, COIN_S)
+	elseif s >= 1 then
+		return string.format("%s|cffc9d0d8%d|r%s |cffdd8f5a%02d|r%s", sign, s, COIN_S, c, COIN_C)
+	else
+		return string.format("%s|cffdd8f5a%d|r%s", sign, c, COIN_C)
+	end
+end
+
+-- Letter form of FormatMoney (same rounding, padding and "--" for nil/0), without coin textures.
+function NS.FormatMoneyText(copper, compact)
 	if not copper or copper == 0 then
 		return "|cff6e6354--|r"
 	end
@@ -492,6 +561,7 @@ function NS.ResetCraftsColumns()
 	db.craftsColOrder = order
 	db.craftsColWidths = {}
 	for k, v in pairs(NS.CRAFTS_COL_DEFAULT_WIDTHS) do db.craftsColWidths[k] = v end
+	db.craftsHiddenCols = {}
 	if NS.CraftsTab and NS.CraftsTab.frame then
 		if NS.CraftsTab.LayoutColumns then pcall(NS.CraftsTab.LayoutColumns, NS.CraftsTab) end
 		if NS.CraftsTab.RenderVisibleRows then pcall(NS.CraftsTab.RenderVisibleRows, NS.CraftsTab) end

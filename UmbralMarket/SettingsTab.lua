@@ -372,7 +372,7 @@ function ST:UpdatePreview()
 	-- generic WoW item tooltip lines
 	entries[#entries + 1] = { "|cffffffffFlask of Supreme Power|r" }
 	entries[#entries + 1] = { "|cff1eff00Use: Increases spell damage by up to 150 for 2 hrs.|r" }
-	entries[#entries + 1] = { "|cffffffffSell Price:|r |cffc9d0d8" .. "50|r|cff978a73s|r" }
+	entries[#entries + 1] = { "|cffffffffSell Price:|r |cffc9d0d8" .. "50|r" .. ((NS.COIN_ICON and NS.COIN_ICON.s) or "|cff978a73s|r") }
 
 	local enabled = Get("tooltipEnabled") ~= false
 	local shownKeys = {}

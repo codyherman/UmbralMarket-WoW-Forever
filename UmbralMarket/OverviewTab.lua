@@ -134,7 +134,7 @@ OV.HEADER_TIPS = HEADER_TIPS
 local function ShowHeaderTip(self)
 	local tip = HEADER_TIPS[self.col.key]
 	if not tip or not GameTooltip then return end
-	GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+	GameTooltip:SetOwner(self, "ANCHOR_TOP")
 	GameTooltip:SetText(tip[1], 0.953, 0.788, 0.373)
 	GameTooltip:AddLine(tip[2], 0.92, 0.89, 0.82, true)
 	if self.col.sort then
@@ -321,7 +321,7 @@ function OV:Create(parent)
 			self.text:SetTextColor(unpack(C.text))
 		end
 		if not GameTooltip then return end
-		GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+		GameTooltip:SetOwner(self, "ANCHOR_TOP")
 		GameTooltip:SetText("Columns", 0.953, 0.788, 0.373)
 		GameTooltip:AddLine("Show, hide, or reorder the table columns.", 0.92, 0.89, 0.82, true)
 		GameTooltip:AddLine("You can also drag a column header to move it, or right-click it.", 0.6, 0.55, 0.45, true)
@@ -2159,21 +2159,22 @@ end
 -- v1.1.0: the RANGE KPI never truncates with "...": full compact money first, then drop copper from
 -- silver amounts >= 10s, then also drop the % change, then whole silver / gold only.
 local function StripColors(t)
+	if NS.StripMoneyMarkup then return NS.StripMoneyMarkup(t) end
 	return (tostring(t or ""):gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", ""))
 end
 local function RangeMoneyTight(copper)
 	local v = floor(math.abs(copper or 0) + 0.5)
 	local g = floor(v / 10000)
 	local sv = floor((v % 10000) / 100)
-	if g == 0 and sv >= 10 then return "|cffc9d0d8" .. sv .. "|r|cff978a73s|r" end
+	if g == 0 and sv >= 10 then return "|cffc9d0d8" .. sv .. "|r" .. NS.COIN_ICON.s end
 	return NS.FormatMoney(copper, true)
 end
 local function RangeMoneyWhole(copper)
 	local v = floor(math.abs(copper or 0) + 0.5)
 	local g = floor(v / 10000)
 	local sv = floor((v % 10000) / 100)
-	if g >= 1 then return "|cfff3c95f" .. g .. "|r|cffc9a36bg|r" end
-	if sv >= 1 then return "|cffc9d0d8" .. sv .. "|r|cff978a73s|r" end
+	if g >= 1 then return "|cfff3c95f" .. g .. "|r" .. NS.COIN_ICON.g end
+	if sv >= 1 then return "|cffc9d0d8" .. sv .. "|r" .. NS.COIN_ICON.s end
 	return NS.FormatMoney(copper, true)
 end
 function FitRangeText(fs, lo, hi, change)

@@ -18,18 +18,21 @@ local function FormatGoldSigned(copper, compact)
 	return prefix .. body
 end
 
+-- Axis ticks use the coin emblems too (they fall back to letters if Core has no icons).
+local AXIS_G = (NS.COIN_ICON and NS.COIN_ICON.g) or "g"
+local AXIS_S = (NS.COIN_ICON and NS.COIN_ICON.s) or "s"
 local function FormatAxisGold(copper)
 	local v = floor(abs(copper or 0) + 0.5)
-	if v == 0 then return "0g" end
+	if v == 0 then return "0" .. AXIS_G end
 	local g = v / 10000
 	if g >= 1000 then
-		return string.format("%.1fk g", g / 1000)
+		return string.format("%.1fk", g / 1000) .. AXIS_G
 	elseif g >= 10 then
-		return string.format("%dg", floor(g + 0.5))
+		return string.format("%d", floor(g + 0.5)) .. AXIS_G
 	elseif g >= 1 then
-		return string.format("%.1fg", g)
+		return string.format("%.1f", g) .. AXIS_G
 	else
-		return string.format("%ds", floor(v / 100 + 0.5))
+		return string.format("%d", floor(v / 100 + 0.5)) .. AXIS_S
 	end
 end
 
@@ -138,7 +141,7 @@ local function CreateGoldChart(parent)
 	box.zoomed = false
 
 	local plot = T.CreateFrame("Frame", nil, box)
-	plot:SetPoint("TOPLEFT", 52, -26)
+	plot:SetPoint("TOPLEFT", 52, -38)
 	plot:SetPoint("BOTTOMRIGHT", -12, 24)
 	T.SkinInset(plot)
 	plot:EnableMouse(true)

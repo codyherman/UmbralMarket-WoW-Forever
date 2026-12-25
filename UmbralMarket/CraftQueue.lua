@@ -214,16 +214,23 @@ function CQ:ResolveRecipe(recipeOrId)
 	if E and not E.ready and E.Build then pcall(E.Build, E) end
 	local found
 	if E then
-		for _, list in ipairs({ E.crafts or {}, E.cooldowns or {} }) do
-			for i = 1, #list do
-				local r = list[i]
-				if (id and r.id == id) or (recipeId and r.recipeId == recipeId) then
-					found = r
-					break
+		-- Match in priority order so an internal UmbralData row id (r.recipeId) can never shadow
+		-- another recipe: output item id, explicit spell, name, then internal row id, and only
+		-- last the WoW spell id passed in Blizzard's recipeID field (profession window selection).
+		local lists = { E.crafts or {}, E.cooldowns or {} }
+		local function scan(pred)
+			for _, list in ipairs(lists) do
+				for i = 1, #list do
+					if pred(list[i]) then return list[i] end
 				end
 			end
-			if found then break end
+			return nil
 		end
+		if id then found = scan(function(r) return r.id == id end) end
+		if not found and spell then found = scan(function(r) return r.spell == spell end) end
+		if not found and name then found = scan(function(r) return r.name == name or r.prodName == name end) end
+		if not found and recipeId then found = scan(function(r) return r.recipeId == recipeId end) end
+		if not found and recipeId and not id then found = scan(function(r) return r.spell == recipeId end) end
 	end
 	if found then
 		id = id or found.id
@@ -1377,9 +1384,16 @@ end
 --    Footer: Craft Next | Craft All | Clear All
 --    Bottom quick-add bar: [-] [1] [+] [Max] [Queue]
 -- ---------------------------------------------------------------------------
+local MakeQtyBox, CommitQtyBox -- defined with the main side Queue panel below
+
 local PROF_W = 286
 local PROF_H = 420
 local PROF_LINE_MAX = 13
+local PROF_ROW_H = 48       -- two-line rows, same as the main UmbralMarket side Queue panel
+local PROF_LIST_TOP = 30
+-- Footer (bottom -> top): quick-add bar [-][1][+][Max][Queue] (y 10..32), Craft Next/All/Clear All
+-- (y 42..64), Total profit / Still to buy / Total spend (y 70..116), divider at 122.
+local PROF_FOOTER_H = 126
 
 -- Horizontal offset from the profession window's right edge that clears the vertical
 -- profession side tabs (Mining / Alchemy / Herbalism / First Aid / Fishing / Cooking), which stick
@@ -1421,6 +1435,11 @@ function CQ:PlaceProfPanel()
 	f:SetPoint("TOPLEFT", host, "TOPRIGHT", self:ProfessionSideOffset(host), 0)
 end
 
+local function ProfScroll(delta)
+	CQ.profScroll = max(0, (CQ.profScroll or 0) - (delta or 0) * 2)
+	CQ:RefreshProfPanel()
+end
+
 function CQ:CreateProfPanel()
 	local host = rawget(_G, "ProfessionsFrame") or rawget(_G, "TradeSkillFrame")
 	if self.profFrame or not host or type(CreateFrame) ~= "function" then return self.profFrame end
@@ -1455,20 +1474,33 @@ function CQ:CreateProfPanel()
 		f.titleText = txt
 	end
 
-	-- Empty state hint
 	local emptyFs = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-	emptyFs:SetPoint("CENTER", f, "CENTER", 0, 28)
+	emptyFs:SetPoint("TOP", f, "TOP", 0, -60)
 	emptyFs:SetWidth(PROF_W - 40)
 	emptyFs:SetJustifyH("CENTER")
-	emptyFs:SetText(MUTED .. "No recipes queued yet.\nSelect a recipe and click Queue below, or add from UmbralMarket's Crafts tab.|r")
+	emptyFs:SetText(MUTED .. "No recipes queued yet.\nSelect a recipe and use Add to Queue, or add from UmbralMarket's Crafts tab.|r")
 	f.emptyFs = emptyFs
 
-	-- Grouped list lines (either profession header or recipe row)
+	-- Scrollable list area (clips rows; mouse wheel scrolls)
+	local list = CreateFrame("Frame", nil, f)
+	list:SetPoint("TOPLEFT", f, "TOPLEFT", 10, -PROF_LIST_TOP)
+	list:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -10, PROF_FOOTER_H)
+	if list.SetClipsChildren then list:SetClipsChildren(true) end
+	if list.EnableMouseWheel then list:EnableMouseWheel(true) end
+	list:SetScript("OnMouseWheel", function(_, delta) ProfScroll(delta) end)
+	f.list = list
+	if f.EnableMouseWheel then f:EnableMouseWheel(true) end
+	f:SetScript("OnMouseWheel", function(_, delta) ProfScroll(delta) end)
+
+	-- Rows: same rich layout as the main side Queue panel
+	--   line 1: icon + recipe name ... craftable / queued   - [qty] + x
+	--   line 2: Spend <coins>                     Profit <+/- coins>
 	f.lines = {}
 	for i = 1, PROF_LINE_MAX do
-		local row = CreateFrame("Button", nil, f)
-		row:SetSize(PROF_W - 22, 22)
-		row:SetPoint("TOPLEFT", f, "TOPLEFT", 11, -30 - (i - 1) * 23)
+		local row = CreateFrame("Button", nil, list)
+		row:SetHeight(PROF_ROW_H - 4)
+		row:SetPoint("TOPLEFT", list, "TOPLEFT", 0, -(i - 1) * PROF_ROW_H)
+		row:SetPoint("TOPRIGHT", list, "TOPRIGHT", 0, -(i - 1) * PROF_ROW_H)
 		row:EnableMouse(true)
 		if row.RegisterForClicks then row:RegisterForClicks("LeftButtonUp", "RightButtonUp") end
 
@@ -1478,20 +1510,62 @@ function CQ:CreateProfPanel()
 
 		local bar = row:CreateTexture(nil, "ARTWORK")
 		bar:SetWidth(3)
-		bar:SetPoint("TOPLEFT", 0, -2)
-		bar:SetPoint("BOTTOMLEFT", 0, 2)
+		bar:SetPoint("TOPLEFT", 0, -3)
+		bar:SetPoint("BOTTOMLEFT", 0, 3)
 		bar:SetColorTexture(0.95, 0.79, 0.37, 0.8)
 		bar:Hide()
 		row.bar = bar
 
 		local ic = row:CreateTexture(nil, "ARTWORK")
-		ic:SetSize(16, 16)
-		ic:SetPoint("LEFT", row, "LEFT", 6, 0)
+		ic:SetSize(20, 20)
+		ic:SetPoint("TOPLEFT", row, "TOPLEFT", 6, -4)
 		row.icon = ic
 
+		local sep = row:CreateTexture(nil, "BORDER")
+		sep:SetHeight(1)
+		sep:SetPoint("BOTTOMLEFT", row, "BOTTOMLEFT", 4, -2)
+		sep:SetPoint("BOTTOMRIGHT", row, "BOTTOMRIGHT", -4, -2)
+		sep:SetColorTexture(0.79, 0.64, 0.42, 0.22)
+		row.sep = sep
+
+		local btnX = CreateFrame("Button", nil, row)
+		btnX:SetSize(14, 18)
+		btnX:SetPoint("TOPRIGHT", row, "TOPRIGHT", -2, -4)
+		local xf = btnX:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+		xf:SetPoint("CENTER"); xf:SetText(CORAL .. "x|r")
+		btnX:SetScript("OnClick", function()
+			if row.recipe then CQ:Remove(row.recipe.id) end
+		end)
+		row.btnX = btnX
+
+		local plus = CreateFrame("Button", nil, row)
+		plus:SetSize(16, 18)
+		plus:SetPoint("RIGHT", btnX, "LEFT", -2, 0)
+		local pf = plus:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+		pf:SetPoint("CENTER"); pf:SetText(GOLD .. "+|r")
+		plus:SetScript("OnClick", function() if row.recipe then CQ:SetQty(row.recipe.id, (row.recipe.count or 1) + 1) end end)
+		row.plus = plus
+
+		local box = MakeQtyBox(row, 28, 18)
+		box:SetPoint("RIGHT", plus, "LEFT", -2, 0)
+		row.qtyBox = box
+
+		local minus = CreateFrame("Button", nil, row)
+		minus:SetSize(16, 18)
+		minus:SetPoint("RIGHT", box, "LEFT", -2, 0)
+		local mf = minus:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+		mf:SetPoint("CENTER"); mf:SetText(MUTED .. "-|r")
+		minus:SetScript("OnClick", function() if row.recipe then CQ:SetQty(row.recipe.id, (row.recipe.count or 1) - 1) end end)
+		row.minus = minus
+
+		local cntFs = row:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+		cntFs:SetPoint("RIGHT", minus, "LEFT", -5, 0)
+		cntFs:SetJustifyH("RIGHT")
+		row.cntFs = cntFs
+
 		local nameFs = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-		nameFs:SetPoint("LEFT", ic, "RIGHT", 6, 0)
-		nameFs:SetWidth(166)
+		nameFs:SetPoint("TOPLEFT", ic, "TOPRIGHT", 5, -1)
+		nameFs:SetPoint("RIGHT", cntFs, "LEFT", -4, 0)
 		nameFs:SetJustifyH("LEFT")
 		if nameFs.SetWordWrap then nameFs:SetWordWrap(false) end
 		row.nameFs = nameFs
@@ -1503,28 +1577,20 @@ function CQ:CreateProfPanel()
 		hdrFs:Hide()
 		row.hdrFs = hdrFs
 
-		local cntFs = row:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-		cntFs:SetPoint("RIGHT", row, "RIGHT", -18, 0)
-		cntFs:SetJustifyH("RIGHT")
-		row.cntFs = cntFs
+		local spend = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+		spend:SetPoint("BOTTOMLEFT", row, "BOTTOMLEFT", 8, 5)
+		spend:SetJustifyH("LEFT")
+		row.spendFs = spend
 
-		local btnX = CreateFrame("Button", nil, row)
-		btnX:SetSize(14, 16)
-		btnX:SetPoint("RIGHT", row, "RIGHT", -2, 0)
-		local xf = btnX:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-		xf:SetPoint("CENTER"); xf:SetText(CORAL .. "x|r")
-		btnX:SetScript("OnClick", function()
-			if row.recipe then CQ:Remove(row.recipe.id) end
-		end)
-		btnX:Hide()
-		row.btnX = btnX
+		local profit = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+		profit:SetPoint("BOTTOMRIGHT", row, "BOTTOMRIGHT", -8, 5)
+		profit:SetJustifyH("RIGHT")
+		row.profitFs = profit
 
 		row:SetScript("OnEnter", function(self)
-			if self.recipe and self.btnX then self.btnX:Show() end
+			if self.recipe then CQ:ShowRecipeTooltip(self, self.recipe) end
 		end)
-		row:SetScript("OnLeave", function(self)
-			if self.btnX then self.btnX:Hide() end
-		end)
+		row:SetScript("OnLeave", function() if GameTooltip then GameTooltip:Hide() end end)
 		row:SetScript("OnClick", function(self, button)
 			if self.isHeader and self.profKey then
 				CQ.collapsedProfs[self.profKey] = not CQ.collapsedProfs[self.profKey]
@@ -1533,6 +1599,8 @@ function CQ:CreateProfPanel()
 				CQ:Remove(self.recipe.id)
 			end
 		end)
+		if row.EnableMouseWheel then row:EnableMouseWheel(true) end
+		row:SetScript("OnMouseWheel", function(_, delta) ProfScroll(delta) end)
 		row:Hide()
 		f.lines[i] = row
 	end
@@ -1540,14 +1608,25 @@ function CQ:CreateProfPanel()
 	-- Footer divider
 	local fdiv = f:CreateTexture(nil, "BORDER")
 	fdiv:SetHeight(1)
-	fdiv:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 11, 74)
-	fdiv:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -11, 74)
+	fdiv:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 11, PROF_FOOTER_H - 4)
+	fdiv:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -11, PROF_FOOTER_H - 4)
 	fdiv:SetColorTexture(0.79, 0.64, 0.42, 0.45)
+
+	-- Footer totals: Total spend / Still to buy / Total profit
+	f.spendFs = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+	f.spendFs:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 14, 104)
+	f.spendFs:SetJustifyH("LEFT")
+	f.stillFs = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+	f.stillFs:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 14, 88)
+	f.stillFs:SetJustifyH("LEFT")
+	f.profitFs = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+	f.profitFs:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 14, 72)
+	f.profitFs:SetJustifyH("LEFT")
 
 	-- Action buttons: Craft Next | Craft All | Clear All
 	local btnNext = T and T.CreateFrame and T.CreateFrame("Button", nil, f) or CreateFrame("Button", nil, f)
 	StyleGoldButton(btnNext, "Craft Next", 88, 22, function() CQ:CraftNext() end)
-	btnNext:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 11, 46)
+	btnNext:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 11, 42)
 	btnNext._umEmerald = true
 	f.btnCraftNext = btnNext
 
@@ -1564,8 +1643,8 @@ function CQ:CreateProfPanel()
 	-- Quick-add bar at the very bottom: [-] [1] [+] [Max] [Queue]
 	local qdiv = f:CreateTexture(nil, "BORDER")
 	qdiv:SetHeight(1)
-	qdiv:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 11, 38)
-	qdiv:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -11, 38)
+	qdiv:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 11, 36)
+	qdiv:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -11, 36)
 	qdiv:SetColorTexture(0.79, 0.64, 0.42, 0.25)
 
 	local btnDec = T and T.CreateFrame and T.CreateFrame("Button", nil, f) or CreateFrame("Button", nil, f)
@@ -1652,33 +1731,30 @@ function CQ:RefreshProfPanel()
 
 	f.emptyFs:SetShown(#sum.recipes == 0)
 
+	local listH = (f.list and f.list.GetHeight and f.list:GetHeight()) or 0
+	if not listH or listH < PROF_ROW_H then listH = PROF_H - PROF_LIST_TOP - PROF_FOOTER_H end
+	local visRows = min(PROF_LINE_MAX, max(1, floor(listH / PROF_ROW_H)))
+	local maxScroll = max(0, #flat - visRows)
+	self.profScroll = min(max(0, self.profScroll or 0), maxScroll)
+	local off = self.profScroll
+
 	for i = 1, PROF_LINE_MAX do
 		local row = f.lines[i]
-		local item = flat[i]
+		local item = (i <= visRows) and flat[i + off] or nil
 		if not item then
 			row.isHeader = nil
 			row.profKey = nil
 			row.recipe = nil
 			row:Hide()
-		elseif item.isHeader then
-			row.isHeader = true
-			row.profKey = item.profKey
-			row.recipe = nil
-			row.bg:SetColorTexture(0.14, 0.11, 0.08, 0.92)
-			row.bar:Show()
-			row.icon:Hide()
-			row.nameFs:Hide()
-			row.cntFs:Hide()
-			row.btnX:Hide()
-			row.hdrFs:SetText(GOLD .. item.label .. "|r")
-			row.hdrFs:Show()
-			row:Show()
 		else
 			local r = item.recipe
 			row.isHeader = false
 			row.profKey = nil
 			row.recipe = r
-			row.bg:SetColorTexture(i % 2 == 0 and 0.09 or 0.06, i % 2 == 0 and 0.08 or 0.05, 0.06, 0.65)
+			row:ClearAllPoints()
+			row:SetPoint("TOPLEFT", f.list, "TOPLEFT", 0, -(i - 1) * PROF_ROW_H)
+			row:SetPoint("TOPRIGHT", f.list, "TOPRIGHT", 0, -(i - 1) * PROF_ROW_H)
+			row.bg:SetColorTexture(0.08, 0.07, 0.05, 0.6)
 			row.bar:Hide()
 			row.hdrFs:Hide()
 			SetIconTexture(row.icon, r.icon)
@@ -1690,9 +1766,21 @@ function CQ:RefreshProfPanel()
 			local col = (craftable <= 0) and CORAL or (craftable >= queued and EMERALD or GOLD)
 			row.cntFs:SetText(col .. tostring(craftable) .. " / " .. tostring(queued) .. "|r")
 			row.cntFs:Show()
+			row.spendFs:SetText(MUTED .. "Spend |r" .. Money(r.spendTotal or 0))
+			row.spendFs:Show()
+			row.profitFs:SetText(MUTED .. "Profit |r" .. SignedProfit(r.profitTotal))
+			row.profitFs:Show()
+			row.qtyBox.entry = r
+			if not (row.qtyBox.HasFocus and row.qtyBox:HasFocus()) then row.qtyBox:SetText(tostring(queued)) end
+			row.qtyBox:Show()
+			row.btnX:Show(); row.minus:Show(); row.plus:Show()
 			row:Show()
 		end
 	end
+
+	f.spendFs:SetText(WHITE .. "Total spend  |r" .. Money(sum.totalSpendCopper or 0))
+	f.stillFs:SetText(WHITE .. "Still to buy  |r" .. Money(sum.stillToBuyCopper or 0))
+	f.profitFs:SetText(WHITE .. "Total profit  |r" .. SignedProfit(sum.totalProfitCopper))
 
 	local ready = self:FindReadyRecipe() ~= nil
 	f.btnCraftNext:SetAccent(ready, true)
@@ -1753,8 +1841,19 @@ if type(CreateFrame) == "function" then
 				CQ:SelectCheapestClassicAuction(pb.itemID, pb.qty)
 			end
 		elseif event == "AUCTION_HOUSE_PURCHASE_COMPLETED" or event == "BAG_UPDATE" then
-			if CQ.ahFrame and CQ.ahFrame.IsShown and CQ.ahFrame:IsShown() then CQ:RefreshAHPanel() end
-			if CQ.profFrame and CQ.profFrame.IsShown and CQ.profFrame:IsShown() then CQ:RefreshProfPanel() end
+			local function doRefresh()
+				CQ.bagRefreshPending = false
+				if CQ.ahFrame and CQ.ahFrame.IsShown and CQ.ahFrame:IsShown() then CQ:RefreshAHPanel() end
+				if CQ.profFrame and CQ.profFrame.IsShown and CQ.profFrame:IsShown() then CQ:RefreshProfPanel() end
+			end
+			if C_Timer and type(C_Timer.After) == "function" then
+				if not CQ.bagRefreshPending then
+					CQ.bagRefreshPending = true
+					C_Timer.After(0, doRefresh)
+				end
+			else
+				doRefresh()
+			end
 		elseif event == "TRADE_SKILL_SHOW" then
 			CQ.profHidden = false
 			CQ:CreateProfPanel()
@@ -1809,7 +1908,7 @@ function CQ:ShowRecipeTooltip(owner, rec)
 	GameTooltip:Show()
 end
 
-local function CommitQtyBox(box, entry)
+function CommitQtyBox(box, entry)
 	if not entry then return end
 	local n = tonumber(box:GetText())
 	if not n then box:SetText(tostring(entry.count or 1)); return end
@@ -1817,7 +1916,7 @@ local function CommitQtyBox(box, entry)
 	if n ~= (entry.count or 1) then CQ:SetQty(entry.id, n) else box:SetText(tostring(entry.count or 1)) end
 end
 
-local function MakeQtyBox(parent, w, h)
+function MakeQtyBox(parent, w, h)
 	local box = CreateFrame("EditBox", nil, parent)
 	box:SetSize(w or 30, h or 18)
 	box:SetAutoFocus(false)
