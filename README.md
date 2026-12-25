@@ -77,7 +77,7 @@ Each time `update_umbral_data.ps1` runs, it first checks this repository for a n
 
 `Data\UmbralData.lua` (your live market data) and your SavedVariables are **never** overwritten or deleted by an update.
 
-If GitHub is unreachable or returns something unexpected, the update is skipped with a warning and the hourly market data refresh still runs. To turn auto-updates off, add `-SkipSelfUpdate`.
+If GitHub is unreachable or returns something unexpected, the update is skipped with a warning and the hourly market data refresh still runs. Automatic addon updates are always enabled.
 
 ## Releasing a new version
 

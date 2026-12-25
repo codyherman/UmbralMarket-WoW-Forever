@@ -14,7 +14,6 @@ param(
     [int]$House = 123,
     [int]$MinIntervalMinutes = 55,
     [switch]$Force,
-    [switch]$SkipSelfUpdate,
     [string]$RepoOwner = 'codyherman',
     [string]$RepoName = 'UmbralMarket-WoW-Forever',
     [string]$RepoBranch = 'main'
@@ -31,9 +30,8 @@ Add-Type -AssemblyName System.Web.Extensions
 # the branch zip and updates the addon files + this script.
 # Never overwrites or deletes Data\UmbralData.lua (live market data).
 # Any failure here only prints a warning, so the hourly market-price refresh
-# below always runs. Use -SkipSelfUpdate to turn the check off.
+# below always runs.
 # ---------------------------------------------------------------------------
-if (-not $SkipSelfUpdate) {
     $umUpdZip = $null
     $umUpdDir = $null
     try {
@@ -167,7 +165,6 @@ if (-not $SkipSelfUpdate) {
             }
         }
     }
-}
 
 if (-not (Test-Path $StateDir)) {
     New-Item -ItemType Directory -Path $StateDir -Force | Out-Null

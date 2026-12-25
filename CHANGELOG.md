@@ -2,6 +2,22 @@
 
 All notable changes to **UmbralMarket** are documented here.
 
+## [1.1.2] - 2026-12-25
+### Added
+- **Profession window sorting and filtering:** Blizzard's own **Filter** dropdown in the profession window now has an **Umbral Market** section with **Sort by profit** and **Profitable only**. Sorting keeps Blizzard's recipe categories and orders recipes within each one, and **Profitable only** hides recipes that are not profitable along with categories it empties.
+- **Add to Queue in the profession window:** a quantity box and an **Add to Queue** button on the recipe detail pane queue the selected recipe, and its reagents go to the Craft Queue shopping list. The docked Profession Queue panel uses the same two-line rows as the main Queue panel (spend and profit per recipe) with **Total spend**, **Still to buy**, and **Total profit** in the footer.
+- **"Last scan: <age>" in the profession window header:** shows how old the price data is (for example `Last scan: 12m ago`) next to the profession title, and updates while the window stays open. Hovering it shows which source the prices come from (in-game AH scan, Umbral Market snapshot, or TSM).
+- **Columns menu on the Crafts table:** a **Columns** button (or right-clicking any column header) opens a menu to show, hide, and reorder Crafts table columns, with **Reset Columns**. The remaining columns resize to fill the table width.
+- **Coin emblems:** gold, silver, and copper amounts now use Blizzard's coin icons instead of `g` / `s` / `c` letters, across the addon and the profession window.
+### Fixed
+- **Recipe ID collisions in the profession window and Craft Queue:** internal recipe row ids could match an unrelated recipe's spell id, so some recipes (for example **Rage Potion** and **Great Rage Potion**) showed the wrong item and prices. Recipes are now matched by spell id, output item, and name before the internal row id.
+- **Profession window cost / sell / profit summary:** the summary was drawn as one multi-line text block, which WoW Forever showed as a single truncated line. **Cost**, **Sell (net)**, and **Profit** are now three separate lines, with the coin icons aligned to the text.
+- **Gold Dashboard trends:** a character stored under a short name is merged into its full character name for every character, not only the one logged in, and brief dips in **All Characters** that recover by the next day no longer distort the trend. A sustained drop still shows.
+- **Tooltip placement:** column header tooltips in the Auction House view now open above the header.
+### Changed
+- **Automatic updates stay enabled:** removed the opt-out switch from `update_umbral_data.ps1` that let the updater's self-update be turned off, so the updater always checks for and installs new addon versions.
+- **Faster profession window:** recipe profit lookups are indexed and cached instead of rescanning every recipe on each row update, scroll, and click.
+
 ## [1.1.1] - 2026-12-24
 ### Added
 - **Price Sources priority list** in **Settings**: drag to reorder and toggle **Live UmbralScan**, **Umbral Market**, **TSM**, and **Auctionator**, with live status tags (`Live` / `Loaded` / `Not installed`). Tooltips, Crafts, Craft Queue, Raid Guide, Auction House, and Favorites all follow your chosen order.
