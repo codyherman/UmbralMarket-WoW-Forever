@@ -2,6 +2,16 @@
 
 All notable changes to **UmbralMarket** are documented here.
 
+## [1.1.1] - 2026-12-24
+### Added
+- **Price Sources priority list** in **Settings**: drag to reorder and toggle **Live UmbralScan**, **Umbral Market**, **TSM**, and **Auctionator**, with live status tags (`Live` / `Loaded` / `Not installed`). Tooltips, Crafts, Craft Queue, Raid Guide, Auction House, and Favorites all follow your chosen order.
+- **Shift-hover stack prices on tooltips:** holding Shift while hovering a stack in your bags (BetterBags and default bags) shows `(xN)` in the tooltip header and multiplies all gold prices by the stack size, updating live as Shift is pressed or released.
+### Changed
+- **Crafts detail card layout polish:** an aligned 3-row grid with a height-matched profit pill, a unified action bar (`Queue`, `Quick Add`, `Craft`, `N craftable`, and the compact chart icon button on the same baseline), and a bronze divider above the KPI strip.
+- **Full character names in the Toons dropdown:** shows full first and last RP character names, with a wider dropdown button and menu to prevent clipping.
+### Fixed
+- **AH chart volume bar spacing:** translucent stock volume bars now clamp against adjacent bars so bars near **Now** never overlap.
+
 ## [1.1.0] - 2026-12-24
 ### Added
 - **Player Gold Dashboard** as the new front page: track your gold over time in **Clean**, **Exact**, and **Bars** display modes, drag to zoom into a time range, seed history from TradeSkillMaster, and see your current gold in the window header.
