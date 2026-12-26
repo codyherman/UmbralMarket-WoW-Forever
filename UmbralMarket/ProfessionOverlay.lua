@@ -1542,26 +1542,10 @@ PO.ProfessionTitleText = function(_, pf) return ProfessionTitleText(pf) end
 function PO:AnchorScanLabel(holder)
 	local pf = rawget(_G, "ProfessionsFrame")
 	if not (holder and pf) then return end
-	local title = ProfessionTitleText(pf)
 	holder:ClearAllPoints()
-	if title then
-		local boxW = (type(title.GetWidth) == "function" and tonumber(title:GetWidth())) or 0
-		local textW = (type(title.GetStringWidth) == "function" and tonumber(title:GetStringWidth())) or 0
-		if boxW > textW + 20 and textW > 0 then
-			local justify = (type(title.GetJustifyH) == "function" and title:GetJustifyH()) or "CENTER"
-			if justify == "LEFT" then
-				holder:SetPoint("LEFT", title, "LEFT", math.ceil(textW) + PO.SCAN_LABEL_GAP, 0)
-			else
-				holder:SetPoint("LEFT", title, "CENTER", math.ceil(textW / 2) + PO.SCAN_LABEL_GAP, 0)
-			end
-		else
-			holder:SetPoint("LEFT", title, "RIGHT", PO.SCAN_LABEL_GAP, 0)
-		end
-		holder.umAnchor = "title"
-	else
-		holder:SetPoint("TOPLEFT", pf, "TOPLEFT", PO.SCAN_LABEL_FALLBACK[1], PO.SCAN_LABEL_FALLBACK[2])
-		holder.umAnchor = "fallback"
-	end
+	-- Pin inside the top title bar immediately to the right of the profession portrait icon.
+	holder:SetPoint("LEFT", pf, "TOPLEFT", 66, -11)
+	holder.umAnchor = "titlebar-left"
 end
 
 function PO:EnsureScanLabel()
@@ -1580,7 +1564,7 @@ function PO:EnsureScanLabel()
 		if tp and type(tp.GetFrameLevel) == "function" then base = math.max(base, tp:GetFrameLevel() or 1) end
 	end
 	if type(pf.GetFrameLevel) == "function" then base = math.max(base, pf:GetFrameLevel() or 1) end
-	if holder.SetFrameLevel then holder:SetFrameLevel(base + 5) end
+	if holder.SetFrameLevel then holder:SetFrameLevel(base + 10) end
 	local fs = holder:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
 	fs:SetPoint("LEFT", holder, "LEFT", 0, 0)
 	if fs.SetJustifyH then fs:SetJustifyH("LEFT") end
