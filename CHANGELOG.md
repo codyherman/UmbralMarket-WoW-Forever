@@ -2,6 +2,10 @@
 
 All notable changes to **UmbralMarket** are documented here.
 
+## [1.1.3] - 2026-12-25
+- **Silent background price sync:** Scheduled task now runs via `conhost.exe --headless` (zero console window flash), and `update_umbral_data.ps1` automatically migrates existing `UmbralMarketUpdater` tasks on their next hourly run.
+- **Profession header Last scan placement:** Pinned the `Last scan` timestamp directly inside the top title bar immediately beside the profession icon.
+
 ## [1.1.2] - 2026-12-25
 ### Added
 - **Profession window sorting and filtering:** Blizzard's own **Filter** dropdown in the profession window now has an **Umbral Market** section with **Sort by profit** and **Profitable only**. Sorting keeps Blizzard's recipe categories and orders recipes within each one, and **Profitable only** hides recipes that are not profitable along with categories it empties.

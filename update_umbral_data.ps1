@@ -24,6 +24,25 @@ $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Web.Extensions
 
 # ---------------------------------------------------------------------------
+# Silent scheduled-task migration: ensure UmbralMarketUpdater launches via
+# conhost.exe --headless so Windows never flashes a console window.
+# ---------------------------------------------------------------------------
+try {
+    $umTask = Get-ScheduledTask -TaskName 'UmbralMarketUpdater' -ErrorAction SilentlyContinue
+    if ($umTask -and $umTask.Actions -and $umTask.Actions.Count -gt 0) {
+        $act0 = $umTask.Actions[0]
+        if ($act0.Execute -and ($act0.Execute -match 'powershell(\.exe)?$') -and ($act0.Execute -notmatch 'conhost')) {
+            $conhost = Join-Path $env:SystemRoot 'System32\conhost.exe'
+            if (Test-Path -LiteralPath $conhost -PathType Leaf) {
+                $newArgs = '--headless powershell.exe ' + $act0.Arguments
+                $newAct = New-ScheduledTaskAction -Execute $conhost -Argument $newArgs -WorkingDirectory $act0.WorkingDirectory
+                Set-ScheduledTask -TaskName 'UmbralMarketUpdater' -Action $newAct -ErrorAction SilentlyContinue | Out-Null
+            }
+        }
+    }
+} catch { }
+
+# ---------------------------------------------------------------------------
 # Auto-updater: pulls the latest UmbralMarket release from GitHub
 # (https://github.com/codyherman/UmbralMarket-WoW-Forever, branch main).
 # Checks version.txt, and when it differs from the installed version downloads
