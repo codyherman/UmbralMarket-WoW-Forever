@@ -2,6 +2,28 @@
 
 All notable changes to **UmbralMarket** are documented here.
 
+## [1.1.4] - 2026-12-27
+### Added
+- **Sell rate in the profession window:** a **Sell rate** line under **Profit** on the recipe detail pane, e.g. `Sell rate: 49% (128/day)`, shown when the item has sale data.
+- **Scrollbars** on the **Craft Queue**, the **Shopping List**, and the profession **Queue** panel. The Craft Queue recipe list now scrolls (5 rows visible) instead of being cut off.
+- **Buy warning** on the Auction House commodities Buy page: a small callout under the Buy button when the live Total Price is meaningfully above the Shopping List estimate (`Over list by +1g 40s (+12%)`), or when the quantity is more than the list still needs (`Buying 40 (list needs 20)`). Display only; it never touches the Buy button.
+- **Vendor buy panel:** when you visit a vendor, a panel lists each Shopping List item the vendor sells, with the count and cost, plus **Buy All** and **No Thanks**.
+### Changed
+- **Chart alignment:** date ticks and AH stock bars now line up with their data points, and **Now** is centered on the last point. Multi-day ranges (`3d`, `7d`, `30d`) show short weekday labels such as `Dec 20 (Sun)` when they fit.
+- **Bought Shopping List materials** grey out and move to the bottom of the list.
+- **Shopping List Cost column** no longer wraps: columns were respaced, and vendor items show a compact `v` tag instead of `vendor`.
+- **Profession window recipe matching** now prefers the recipe name before the output item, so recipes that share an output are told apart.
+### Fixed
+- **AH purchases** now count toward your Shopping List right away, before you pick them up from the mailbox.
+- **AH quantity auto-fill** now updates Total Price, and later refreshes no longer overwrite a quantity you typed.
+- **Shopping List footer** stays on screen when the Auction House extends below the bottom of the screen, and footer totals keep silver on amounts over 100g (e.g. `172g 79s` instead of `172g`).
+- **Transmutes** queue the actual transmute instead of the smelting recipe with the same output (e.g. **Transmute: Iron to Gold** vs **Smelt Gold**). Queue entries saved by the old lookup are repaired.
+- **Craft Next** and **Craft All** work reliably and craft the exact queued recipe. The quick quantity is now an editable box, the queue no longer decrements twice for one craft, and clicks are ignored while a craft is already casting.
+- **Stutter between crafts:** profession list refreshes and known-recipe scans are coalesced, wait until the current cast finishes, and skip rebuilding the list when only reagent counts changed. Queue panels redraw once per burst, and only visible panels are redrawn.
+- **Vendor buy prompt** works on WoW Forever 1.60.1, where the old merchant API was removed, and retries briefly when merchant data arrives late. Vendor prices are recorded for tooltips again.
+- **Craft Queue tooltip** shows where each material is (your bags, bank, mail, AH, and alts) and says when materials need to be grabbed from elsewhere, e.g. `Have all mats (grab from bank/alts)`.
+- **Own inventory double count:** your own TSM inventory is no longer counted again as an alt when the game reports only your first name.
+
 ## [1.1.3] - 2026-12-25
 - **Silent background price sync:** Scheduled task now runs via `conhost.exe --headless` (zero console window flash), and `update_umbral_data.ps1` automatically migrates existing `UmbralMarketUpdater` tasks on their next hourly run.
 - **Profession header Last scan placement:** Pinned the `Last scan` timestamp directly inside the top title bar immediately beside the profession icon.
