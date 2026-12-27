@@ -1,7 +1,7 @@
 -- Core namespace, Umbral Market bronze-and-gold palette, formatters, SavedVariables, and slash commands.
 local ADDON_NAME, NS = ...
 NS.name = ADDON_NAME
-NS.version = "1.1.3"
+NS.version = "1.1.4"
 
 local floor, abs, max, min = math.floor, math.abs, math.max, math.min
 
@@ -2302,6 +2302,39 @@ function NS.ScheduleKnownScan(delay)
 	end
 end
 
+-- Profession-window events (TRADE_SKILL_LIST_UPDATE fires after EVERY craft) used to run the full
+-- known-recipe scan (GetAllRecipeIDs + GetRecipeInfo/schematic for every recipe, plus the spell
+-- scan) immediately and again 0.25s later, i.e. twice per potion. Coalesce the burst into one
+-- scan, and while the player is mid-cast wait until the cast finishes so the scan never lands
+-- between two potions.
+NS.KNOWN_SCAN_COALESCE_SEC = 0.5
+local function PlayerMidCast()
+	if type(UnitCastingInfo) == "function" then
+		local ok, name = pcall(UnitCastingInfo, "player")
+		if ok and name then return true end
+	end
+	return false
+end
+
+function NS.ScheduleKnownScanCoalesced(delay)
+	if not (C_Timer and type(C_Timer.After) == "function") then
+		NS.ScheduleKnownScan(delay)
+		return
+	end
+	if NS.knownScanPending then return end
+	NS.knownScanPending = true
+	local function run()
+		if PlayerMidCast() then
+			C_Timer.After(NS.KNOWN_SCAN_COALESCE_SEC, run)
+			return
+		end
+		NS.knownScanPending = false
+		NS.knownScanRuns = (NS.knownScanRuns or 0) + 1
+		NS.ScheduleKnownScan(delay)
+	end
+	C_Timer.After(NS.KNOWN_SCAN_COALESCE_SEC, run)
+end
+
 -- ---------------------------------------------------------------------------
 -- v1.0.3: Shift-click an item anywhere in UmbralMarket to put it into chat, the Blizzard
 -- Auction House search box, or a focused search box from TSM / Auctionator / bag search.
@@ -2436,12 +2469,26 @@ if CreateFrame then
 		if event == "TRADE_SKILL_SHOW" or event == "CRAFT_SHOW" or event == "TRADE_SKILL_LIST_UPDATE"
 			or event == "TRADE_SKILL_DATA_SOURCE_CHANGED" then
 			-- scan now and again 0.25s later (profession data can arrive a moment after the event)
-			if NS.db then NS.ScheduleKnownScan(0.25) end
+			if NS.db then
+				if event == "TRADE_SKILL_SHOW" or event == "CRAFT_SHOW" then
+					NS.ScheduleKnownScan(0.25)
+				else
+					NS.ScheduleKnownScanCoalesced(0.25)
+				end
+			end
 			return
 		elseif event == "TRADE_SKILL_UPDATE" or event == "CRAFT_UPDATE"
 			or event == "PLAYER_ENTERING_WORLD" or event == "SPELLS_CHANGED" or event == "SKILL_LINES_CHANGED"
 			or event == "NEW_RECIPE_LEARNED" or event == "LEARNED_SPELL_IN_TAB" then
-			if NS.db then NS.ScheduleKnownScan(event == "PLAYER_ENTERING_WORLD" and 1.0 or nil) end
+			if NS.db then
+				if event == "PLAYER_ENTERING_WORLD" then
+					NS.ScheduleKnownScan(1.0)
+				elseif event == "TRADE_SKILL_UPDATE" or event == "CRAFT_UPDATE" then
+					NS.ScheduleKnownScanCoalesced(nil)
+				else
+					NS.ScheduleKnownScan(nil)
+				end
+			end
 			return
 		end
 		if event == "ADDON_LOADED" and arg1 == ADDON_NAME then

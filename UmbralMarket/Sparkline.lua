@@ -168,11 +168,11 @@ local function PointWhen(p, info)
 	if not p or not p.t then return "" end
 	info = info or {}
 	local id = info.id
-	if p.now then return "Now (" .. date("%b %d, %H:%M", p.t) .. ")" end
+	if p.now then return "Now (" .. date("%a %b %d, %H:%M", p.t) .. ")" end
 	if id == "24h" then
 		if p.daily then return date("%a %b %d", p.t + 43200) .. " (daily price)" end
 		local b0 = p.b0 or p.t
-		return date("%b %d, %H:00", b0) .. "-" .. date("%H:00", b0 + 3600)
+		return date("%a %b %d, %H:00", b0) .. "-" .. date("%H:00", b0 + 3600)
 	end
 	if id == "3d" then
 		if p.daily then return date("%a %b %d", p.t + 43200) .. " (daily price)" end
@@ -366,40 +366,36 @@ function S.CreateDetailChart(parent)
 		end
 		local col = self.volColor
 		local m = #items
-		local prevRight = -1
+		-- WAA-50: bars are always symmetric around their point, so the bar center == the point / tick x.
+		-- When a neighbour is close (e.g. Now right after the last daily point) the bar narrows equally
+		-- on both sides instead of being pushed sideways.
 		for k = 1, m do
 			local it = items[k]
-			local x1 = max(0, it.cx - bw / 2)
-			local x2 = min(pw, it.cx + bw / 2)
+			local half = bw / 2
 			if k > 1 then
 				local distL = it.cx - items[k - 1].cx
 				local padL = (distL >= 6) and 1 or 0.5
-				local limL = (items[k - 1].cx + it.cx) / 2 + padL
-				if x1 < limL then x1 = limL end
+				half = min(half, distL / 2 - padL)
 			end
 			if k < m then
 				local distR = items[k + 1].cx - it.cx
 				local padR = (distR >= 6) and 1 or 0.5
-				local limR = (it.cx + items[k + 1].cx) / 2 - padR
-				if x2 > limR then x2 = limR end
+				half = min(half, distR / 2 - padR)
 			end
-			if prevRight >= 0 and x1 < prevRight + 0.5 then
-				x1 = prevRight + 0.5
-			end
-			local w = x2 - x1
-			if w >= 1 then
+			half = min(half, it.cx, pw - it.cx)
+			if half >= 0.5 then
+				local x1, x2 = it.cx - half, it.cx + half
 				local b = GetVolBar(it.i)
 				local h = max(1, (it.q / maxQ) * maxH)
 				b:ClearAllPoints()
 				b:SetPoint("BOTTOMLEFT", self.plot, "BOTTOMLEFT", x1, 0)
-				b:SetSize(w, h)
+				b:SetSize(x2 - x1, h)
 				b:SetColorTexture(col[1], col[2], col[3], self.VOL_ALPHA)
 				b._alpha = self.VOL_ALPHA
 				b._q = it.q
 				b._x1 = x1
 				b._x2 = x2
 				b:Show()
-				prevRight = x2
 			end
 		end
 		self.hasVol = true
@@ -554,14 +550,18 @@ function S.CreateDetailChart(parent)
 			tmin, tmax = 0, max(1, #pts - 1)
 		end
 
+		-- WAA-50: inset the timeline by half the widest stock bar (bars are at most 18px wide) so the
+		-- first / last bar is never clipped by the plot edge and stays centered on its point.
+		local xPad = min(10, pw * 0.05)
+		local plotW = pw - 2 * xPad
 		local function TX(t)
-			local x = ((t - tmin) / (tmax - tmin)) * pw
-			if x < 0 then x = 0 elseif x > pw then x = pw end
+			local x = xPad + ((t - tmin) / (tmax - tmin)) * plotW
+			if x < xPad then x = xPad elseif x > pw - xPad then x = pw - xPad end
 			return x
 		end
 		local function X(i)
 			local t = pts[i].t
-			if not t or tmax <= tmin then return ((i - 1) / max(1, #pts - 1)) * pw end
+			if not t or tmax <= tmin then return xPad + ((i - 1) / max(1, #pts - 1)) * plotW end
 			return TX(t)
 		end
 		local function Y(v)
@@ -651,82 +651,219 @@ function S.CreateDetailChart(parent)
 			lx, ly = nx, ny
 		end
 
-		-- X axis labels: timeframe ticks from the engine (v1.0.8), else first / middle / last point
-		local hourly = self.info and self.info.hourly
-		local ticks = self.info and self.info.ticks
-		if ticks and #ticks > 0 and info0.t0 then
-			local li, ti = 0, 0
-			local placed = {} -- label centers already used, to skip labels that would collide
-			local lastDay
-			for _, tk in ipairs(ticks) do
-				if tk.t >= tmin and tk.t <= tmax then
-					local x = TX(tk.t)
-					ti = ti + 1
-					local mark = GetTick(ti)
-					mark:SetColorTexture(C.textMuted[1], C.textMuted[2], C.textMuted[3], tk.major and 0.8 or 0.35)
-					mark:ClearAllPoints()
-					mark:SetPoint("TOP", self.plot, "BOTTOMLEFT", x, 0)
-					mark:SetSize(1, tk.major and 4 or 2)
-					local text = tk.label
-					if text and info0.id == "24h" then
-						local day = date("%b %d", tk.t)
-						if day ~= lastDay then text = day .. " " .. text end
+		-- X axis (WAA-50): every tick mark and date label is anchored to a DATA POINT and drawn at that
+		-- point's own x (X(i)), so ticks / labels sit dead-center under the dot and AH stock bar.
+		-- Previously ticks came from engine calendar boundaries (local midnight for 7d / 30d) while daily
+		-- points are stamped at 00:00 UTC, which shifted every date ~5h (UTC-5) to the right of its bar,
+		-- and "Now" was right-aligned to the plot edge instead of centered on the final point.
+		do
+			local id = info0.id or ""
+			local hourly = self.info and self.info.hourly
+			local nPts = #pts
+			local lastIsNow = pts[nPts].now and true or false
+			local dailyKind = (id == "7d" or id == "30d" or id == "1y")
+			local off = (NS.Engine and NS.Engine.LocalOffset and pts[nPts].t) and NS.Engine.LocalOffset(pts[nPts].t) or 0
+
+			local function WD(t)
+				local w = date("%a", t) or ""
+				if #w > 3 then w = w:sub(1, 3) end
+				return w
+			end
+			-- timestamp that names the calendar day of a point (same convention as the hover tooltip)
+			local function DayStamp(p)
+				if p.daily or dailyKind then return (p.dayT or p.b0 or p.t) + 43200 end
+				return p.b0 or p.t
+			end
+			local function DateLabel(p, withWd)
+				local t = DayStamp(p)
+				local s = date("%b %d", t)
+				if withWd then s = s .. " (" .. WD(t) .. ")" end
+				return s
+			end
+			local function LocalHour(p)
+				return floor(((p.b0 or p.t) + off) / 3600) % 24
+			end
+
+			-- classify points: tick (draw a mark) / cand (may carry a date label)
+			local marks, cands = {}, {}
+			local lastMonth
+			for i = 1, nPts do
+				local p = pts[i]
+				if p.t and not (i == nPts and lastIsNow) then
+					local tick, cand, major = false, false, true
+					if id == "24h" then
+						if p.daily then
+							tick, cand = true, true
+						else
+							tick = true
+							cand = (LocalHour(p) % 3 == 0)
+						end
+						major = cand
+					elseif id == "3d" then
+						tick = true
+						cand = p.daily or (LocalHour(p) == 0)
+						major = cand
+					elseif id == "7d" or id == "30d" then
+						tick, cand = true, true
+					elseif id == "1y" then
+						local m = date("!*t", (p.b0 or p.t) + 43200)
+						local key = type(m) == "table" and (m.year * 12 + m.month) or nil
+						if key and key ~= lastMonth then
+							if lastMonth ~= nil or (type(m) == "table" and m.day <= 3) then
+								tick, cand = true, true
+							end
+							lastMonth = key
+						end
+					else
+						tick, cand = true, true
+					end
+					if tick then marks[#marks + 1] = { i = i, major = major } end
+					if cand then cands[#cands + 1] = i end
+				end
+			end
+
+			-- tick marks, each centered on its point
+			for ti, m in ipairs(marks) do
+				local mark = GetTick(ti)
+				mark:SetColorTexture(C.textMuted[1], C.textMuted[2], C.textMuted[3], m.major and 0.8 or 0.35)
+				mark:ClearAllPoints()
+				mark:SetPoint("TOP", self.plot, "BOTTOMLEFT", X(m.i), 0)
+				mark:SetSize(1, m.major and 4 or 2)
+				mark._x = X(m.i)
+				mark._pt = m.i
+			end
+			local li = 0
+			if lastIsNow then
+				local mark = GetTick(#marks + 1)
+				mark:SetColorTexture(C.textMuted[1], C.textMuted[2], C.textMuted[3], 0.8)
+				mark:ClearAllPoints()
+				mark:SetPoint("TOP", self.plot, "BOTTOMLEFT", X(nPts), 0)
+				mark:SetSize(1, 4)
+				mark._x = X(nPts)
+				mark._pt = nPts
+			end
+
+			local measure = GetXLabel(1)
+			local function Width(text)
+				measure:SetText(text)
+				local w = measure.GetStringWidth and measure:GetStringWidth()
+				if not w or w <= 0 then w = #text * 6 end
+				return w
+			end
+			local GAP = 8
+			-- left / right limits: labels may spill into the axis-label margin (left) and the frame edge (right)
+			local leftLimit, rightLimit = -60, pw + 12
+
+			-- "Now" centered on the final point
+			local nowX, nowHalf = nil, 0
+			if lastIsNow or nPts >= 1 then
+				nowX = X(nPts)
+				nowHalf = Width("Now") / 2
+			end
+
+			-- choose label texts: prefer weekday form on multi-day ranges, then thin by stride until no overlap
+			local function Build(withWd, stride)
+				local out = {}
+				local k = 0
+				for _, i in ipairs(cands) do
+					k = k + 1
+					if (k - 1) % stride == 0 then
+						local p = pts[i]
+						local text
+						if id == "24h" and not p.daily then
+							text = date("%H:%M", p.b0 or p.t)
+						elseif id == "1y" then
+							text = date("%b", DayStamp(p))
+						elseif dailyKind or p.daily or id == "3d" then
+							text = DateLabel(p, withWd)
+						else
+							text = hourly and date("%H:%M", p.t) or date("%b %d", p.t)
+						end
+						out[#out + 1] = { i = i, text = text, x = X(i) }
+					end
+				end
+				return out
+			end
+			-- drop labels that would run past the edges or into "Now", then check neighbours don't overlap
+			local function Prune(list)
+				local out = {}
+				for _, e in ipairs(list) do
+					local half = Width(e.text) / 2
+					local l, r = e.x - half, e.x + half
+					local ok = l >= leftLimit and r <= rightLimit
+					if nowX and r > (nowX - nowHalf) - GAP then ok = false end
+					if ok then out[#out + 1] = e end
+				end
+				return out
+			end
+			local function Fits(list)
+				local prevRight = nil
+				for _, e in ipairs(list) do
+					local half = Width(e.text) / 2
+					local l, r = e.x - half, e.x + half
+					if prevRight and l < prevRight + GAP then return false end
+					prevRight = r
+				end
+				return #list > 0 or #cands == 0
+			end
+			local chosen
+			local wantWd = (id == "3d" or id == "7d" or id == "30d")
+			local maxStride = max(1, #cands)
+			if wantWd then
+				for stride = 1, maxStride do
+					local list = Prune(Build(true, stride))
+					if Fits(list) then chosen = list; break end
+				end
+			end
+			if not chosen then
+				for stride = 1, maxStride do
+					local list = Prune(Build(false, stride))
+					if Fits(list) then chosen = list; break end
+				end
+			end
+			chosen = chosen or {}
+
+			-- 24h: prefix the date on the first hourly label and whenever the day changes
+			if id == "24h" then
+				local lastDay
+				for _, e in ipairs(chosen) do
+					local p = pts[e.i]
+					if not p.daily then
+						local day = date("%b %d", p.b0 or p.t)
+						if day ~= lastDay then e.text = day .. " " .. e.text end
 						lastDay = day
 					end
-					if text and tk.major then
-						local half = #text * 3 + 4
-						local cx = x
-						if cx - half < 0 then cx = half end
-						if cx + half > pw then cx = pw - half end
-						local clash = false
-						for _, q in ipairs(placed) do
-							if math.abs(q[1] - cx) < q[2] + half then clash = true; break end
-						end
-						-- keep clear of the "Now" label at the right edge (v1.1.0: compare the
-						-- clamped label's right edge with where "Now" starts, so a shifted label
-						-- like "Dec 22" can never run into "Now")
-						local nowHalf = 3 * 3 + 4
-						if cx + half > pw - (2 * nowHalf) - 6 then clash = true end
-						if not clash then
-							li = li + 1
-							local lab = GetXLabel(li)
-							lab:ClearAllPoints()
-							lab:SetText(text)
-							lab:SetPoint("TOP", self.plot, "BOTTOMLEFT", cx, -5)
-							lab._cx = cx
-							placed[#placed + 1] = { cx, half }
-						end
-					end
 				end
-			end
-			-- "Now" at the right edge of the window
-			li = li + 1
-			local lab = GetXLabel(li)
-			lab:ClearAllPoints()
-			lab:SetText("Now")
-			lab:SetPoint("TOPRIGHT", self.plot, "BOTTOMRIGHT", 0, -5)
-			lab._cx = pw - #"Now" * 3
-		else
-			local picks = { 1 }
-			if n >= 5 then picks[#picks + 1] = floor(n / 2) + 1 end
-			if n >= 2 then picks[#picks + 1] = n end
-			for k, idx in ipairs(picks) do
-				local p = pts[idx]
-				if p and p.t then
-					local lab = GetXLabel(k)
-					lab:ClearAllPoints()
-					local x = X(idx)
-					local text = p.now and "Now" or (hourly and date("%H:%M", p.t) or date("%b %d", p.t))
-					lab:SetText(text)
-					if idx == 1 then
-						lab:SetPoint("TOPLEFT", self.plot, "BOTTOMLEFT", 0, -3)
-					elseif idx == n then
-						lab:SetPoint("TOPRIGHT", self.plot, "BOTTOMRIGHT", 0, -3)
-					else
-						lab:SetPoint("TOP", self.plot, "BOTTOMLEFT", x, -3)
-					end
+				-- prefixing widens labels: drop any that now collide (keep earlier ones)
+				local kept, prevRight = {}, nil
+				for _, e in ipairs(chosen) do
+					local half = Width(e.text) / 2
+					local l, r = e.x - half, e.x + half
+					local ok = (not prevRight or l >= prevRight + GAP) and (not nowX or r <= nowX - nowHalf - GAP)
+					if ok then kept[#kept + 1] = e; prevRight = r end
 				end
+				chosen = kept
 			end
+
+			for _, e in ipairs(chosen) do
+				li = li + 1
+				local lab = GetXLabel(li)
+				lab:ClearAllPoints()
+				lab:SetText(e.text)
+				lab:SetPoint("TOP", self.plot, "BOTTOMLEFT", e.x, -5)
+				lab._cx = e.x
+				lab._pt = e.i
+			end
+			if nowX then
+				li = li + 1
+				local lab = GetXLabel(li)
+				lab:ClearAllPoints()
+				lab:SetText("Now")
+				lab:SetPoint("TOP", self.plot, "BOTTOMLEFT", nowX, -5)
+				lab._cx = nowX
+				lab._pt = nPts
+			end
+			measure:SetText(measure._text or "")
 		end
 
 		if not self.hoverIdx then self:DefaultFooter() end

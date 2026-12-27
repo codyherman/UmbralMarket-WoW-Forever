@@ -40,6 +40,12 @@ local function Money(copper)
 	return tostring(copper or 0) .. "c"
 end
 
+-- Footer totals keep silver even at 100g+ (compact Money drops it, so "172g 79s" became "172g").
+local function FooterMoney(copper)
+	if NS.FormatMoney then return NS.FormatMoney(copper, false) end
+	return Money(copper)
+end
+
 local function PlainMoney(copper)
 	local txt = Money(math.abs(copper or 0))
 	return txt:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")
@@ -76,6 +82,11 @@ end
 
 function CQ:NotifyChanged()
 	for _, fn in ipairs(self.listeners) do pcall(fn) end
+	if self.deferNotify then
+		-- Craft completion: counts are updated now, panels redraw once (coalesced) shortly after.
+		self:ScheduleQueueRefresh()
+		return
+	end
 	self:RefreshAll()
 	if NS.CraftsTab and NS.CraftsTab.UpdateQueueBadge then
 		pcall(NS.CraftsTab.UpdateQueueBadge, NS.CraftsTab)
@@ -139,7 +150,14 @@ local function BestReagentCost(itemID)
 	return 0, false
 end
 
-local function OnHandCount(itemID)
+-- AH purchases are delivered by mail, so bags do not change right away and TSM's mail count
+-- only refreshes on logout. sessionBought credits confirmed AH purchases immediately.
+-- Whenever the real on-hand count (bags/bank/mail/AH) rises, that rise is assumed to be the
+-- purchased items arriving, so the same amount is removed from sessionBought (never double counted).
+CQ.sessionBought = CQ.sessionBought or {}
+CQ.lastBaseOnHand = CQ.lastBaseOnHand or {}
+
+local function BaseOnHandCount(itemID)
 	itemID = tonumber(itemID)
 	if not itemID then return 0 end
 	if NS.ItemTooltip and NS.ItemTooltip.GetOnHand then
@@ -152,6 +170,82 @@ local function OnHandCount(itemID)
 		if ok and type(n) == "number" then return n end
 	end
 	return 0
+end
+
+function CQ:ReconcileSessionBought(itemID)
+	local bought = self.sessionBought[itemID] or 0
+	local base = BaseOnHandCount(itemID)
+	local prev = self.lastBaseOnHand[itemID]
+	if bought > 0 and prev and base > prev then
+		bought = max(0, bought - (base - prev))
+		self.sessionBought[itemID] = bought > 0 and bought or nil
+	end
+	self.lastBaseOnHand[itemID] = base
+	return bought, base
+end
+
+function CQ:SessionBoughtCount(itemID)
+	itemID = tonumber(itemID)
+	if not itemID or not self.sessionBought[itemID] then return 0 end
+	local bought = self:ReconcileSessionBought(itemID)
+	return bought or 0
+end
+
+local function OnHandCount(itemID)
+	itemID = tonumber(itemID)
+	if not itemID then return 0 end
+	local base = BaseOnHandCount(itemID)
+	local bought = CQ.sessionBought[itemID] and CQ:ReconcileSessionBought(itemID) or 0
+	if not CQ.sessionBought[itemID] then CQ.lastBaseOnHand[itemID] = base end
+	return base + (bought or 0)
+end
+
+-- Record a confirmed AH purchase (called on COMMODITY_PURCHASE_SUCCEEDED / buyout completed).
+function CQ:CommitPendingPurchase(pending)
+	pending = pending or self.pendingPurchase
+	self.pendingPurchase = nil
+	if not pending or not pending.itemID or (pending.qty or 0) <= 0 then return false end
+	if pending.at and Clock() - pending.at > 60 then return false end
+	local id = pending.itemID
+	-- Make sure the baseline is captured BEFORE crediting, so the later arrival is seen as a rise.
+	self:ReconcileSessionBought(id)
+	self.sessionBought[id] = (self.sessionBought[id] or 0) + pending.qty
+	self:NotifyChanged()
+	return true
+end
+
+function CQ:InstallPurchaseHooks()
+	if self.purchaseHooksInstalled then return true end
+	local CAH = rawget(_G, "C_AuctionHouse")
+	if type(hooksecurefunc) ~= "function" or type(CAH) ~= "table" then return false end
+	local hooked = false
+	-- hooksecurefunc only observes the call; Blizzard's secure purchase flow is untouched.
+	if type(CAH.ConfirmCommoditiesPurchase) == "function" then
+		local ok = pcall(hooksecurefunc, CAH, "ConfirmCommoditiesPurchase", function(itemID, qty)
+			CQ.pendingPurchase = { itemID = tonumber(itemID), qty = floor(tonumber(qty) or 0), at = Clock(), confirmed = true }
+		end)
+		hooked = ok or hooked
+	elseif type(CAH.StartCommoditiesPurchase) == "function" then
+		-- Fallback only: Start happens before the confirmation dialog, so a cancel could leave it pending.
+		pcall(hooksecurefunc, CAH, "StartCommoditiesPurchase", function(itemID, qty)
+			CQ.pendingPurchase = { itemID = tonumber(itemID), qty = floor(tonumber(qty) or 0), at = Clock() }
+		end)
+	end
+	if type(CAH.PlaceBid) == "function" and type(CAH.GetAuctionInfoByID) == "function" then
+		pcall(hooksecurefunc, CAH, "PlaceBid", function(auctionID, bid)
+			local ok, info = pcall(CAH.GetAuctionInfoByID, auctionID)
+			if ok and type(info) == "table" then
+				local id = (type(info.itemKey) == "table" and tonumber(info.itemKey.itemID)) or tonumber(info.itemID)
+				local buyout = tonumber(info.buyoutAmount)
+				-- Only buyouts deliver the item; plain bids may never win.
+				if id and buyout and tonumber(bid) and tonumber(bid) >= buyout then
+					CQ.pendingBid = { itemID = id, qty = tonumber(info.quantity) or 1, auctionID = auctionID, at = Clock() }
+				end
+			end
+		end)
+	end
+	self.purchaseHooksInstalled = hooked
+	return hooked
 end
 
 local function BagCount(itemID)
@@ -194,8 +288,159 @@ end
 -- ---------------------------------------------------------------------------
 -- Recipe lookup (Engine crafts/cooldowns + C_TradeSkillUI fallback)
 -- ---------------------------------------------------------------------------
+-- WAA-53: several recipes can share one output item (Transmute: Iron to Gold and Mining's
+-- Smelt Gold both make Gold Bar 3577; Earth/Undeath to Water both make Essence of Water), and
+-- UmbralData row ids share a number space with WoW spell ids (spell 11480 = Transmute: Mithril
+-- to Truesilver, row id 11480 = Arcanite Rod). So a recipe is identified by its exact spell /
+-- row id / recipe name FIRST; the output item id is only used when the caller gave no recipe
+-- identity at all, or when exactly one recipe makes that item.
+local function AllEngineRecipes()
+	local E = NS.Engine
+	if E and not E.ready and E.Build then pcall(E.Build, E) end
+	if not E then return {} end
+	local out = {}
+	for _, list in ipairs({ E.crafts or {}, E.cooldowns or {} }) do
+		for i = 1, #list do out[#out + 1] = list[i] end
+	end
+	return out
+end
+
+local function NormName(s)
+	if type(s) ~= "string" then return nil end
+	s = s:lower():gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")
+	s = s:gsub("^%s+", ""):gsub("%s+$", "")
+	if s == "" then return nil end
+	return s
+end
+
+local function SameRecipe(a, b)
+	if not a or not b then return false end
+	if a == b then return true end
+	if a.recipeId and b.recipeId then return a.recipeId == b.recipeId end
+	if a.spell and b.spell then return a.spell == b.spell end
+	return false
+end
+
+-- Pick the single recipe in cands that fits the other hints (name, profession, output item).
+-- Returns nil when nothing fits or more than one still fits.
+local function NarrowCandidates(cands, id, name, prof)
+	if #cands == 0 then return nil end
+	if #cands == 1 then return cands[1] end
+	local n = NormName(name)
+	if n then
+		local f = {}
+		for _, r in ipairs(cands) do if NormName(r.name) == n then f[#f + 1] = r end end
+		if #f == 1 then return f[1] end
+		if #f > 1 then cands = f end
+	end
+	if prof and prof ~= "" and prof ~= "Craft" then
+		local f = {}
+		for _, r in ipairs(cands) do if r.prof == prof then f[#f + 1] = r end end
+		if #f == 1 then return f[1] end
+		if #f > 1 then cands = f end
+	end
+	if id then
+		local f = {}
+		for _, r in ipairs(cands) do if r.id == id then f[#f + 1] = r end end
+		if #f == 1 then return f[1] end
+	end
+	return nil
+end
+
+local function FilterRecipes(all, pred)
+	local out = {}
+	for i = 1, #all do if pred(all[i]) then out[#out + 1] = all[i] end end
+	return out
+end
+
+-- Finds the engine recipe the caller means. Returns recipe, identityGiven.
+local function FindEngineRecipe(id, recipeId, spell, name, prof)
+	local all = AllEngineRecipes()
+	local n = NormName(name)
+	local nameHits = {}
+	if n then nameHits = FilterRecipes(all, function(r) return NormName(r.name) == n end) end
+	local nameHit = NarrowCandidates(nameHits, id, nil, prof)
+	local identityGiven = (spell ~= nil) or (recipeId ~= nil) or (#nameHits > 0)
+
+	-- 1) explicit WoW spell id
+	if spell then
+		local hits = FilterRecipes(all, function(r) return r.spell == spell and r.spell > 0 end)
+		local hit = NarrowCandidates(hits, id, name, prof)
+		if hit then
+			-- Saved entries written by the old output-item lookup can carry the transmute's
+			-- name + Blizzard recipeID but the smelting recipe's spell. Trust the name when the
+			-- stored recipeId backs the named recipe and not the spell-matched one.
+			if nameHit and not SameRecipe(nameHit, hit) and recipeId then
+				local backsName = (recipeId == nameHit.spell) or (recipeId == nameHit.recipeId)
+				local backsHit = (recipeId == hit.spell) or (recipeId == hit.recipeId)
+				if backsName and not backsHit then return nameHit, identityGiven end
+			end
+			return hit, identityGiven
+		end
+		if #hits == 0 and nameHit then return nameHit, identityGiven end
+		if #hits > 0 then return nil, identityGiven end
+	end
+
+	-- 2) recipeId: CraftsTab / ProfessionOverlay rows store the UmbralData row id, while
+	--    Blizzard's profession window passes its recipeID, which is the WoW spell id.
+	if recipeId then
+		if nameHit and (recipeId == nameHit.spell or recipeId == nameHit.recipeId) then
+			return nameHit, identityGiven
+		end
+		local pool, seen = {}, {}
+		for _, r in ipairs(all) do
+			if (r.spell and r.spell == recipeId) or (r.recipeId and r.recipeId == recipeId) then
+				if not seen[r] then seen[r] = true; pool[#pool + 1] = r end
+			end
+		end
+		local hit = NarrowCandidates(pool, id, name, prof)
+		if hit then return hit, identityGiven end
+		if nameHit then return nameHit, identityGiven end
+		if #pool > 0 then return nil, identityGiven end
+	end
+
+	-- 3) exact recipe name
+	if nameHit then return nameHit, identityGiven end
+	if #nameHits > 0 then return nil, identityGiven end
+
+	-- 4) output item id, only when no recipe identity was given or only one recipe makes it
+	if id then
+		local outs = FilterRecipes(all, function(r) return r.id == id end)
+		if #outs == 1 then return outs[1], identityGiven end
+		if #outs > 1 and not identityGiven then
+			if prof and prof ~= "" and prof ~= "Craft" then
+				local f = FilterRecipes(outs, function(r) return r.prof == prof end)
+				if #f >= 1 then return f[1], identityGiven end
+			end
+			if n then
+				local f = FilterRecipes(outs, function(r) return NormName(r.prodName) == n end)
+				if #f == 1 then return f[1], identityGiven end
+			end
+			return outs[1], identityGiven
+		end
+	end
+	return nil, identityGiven
+end
+
+-- Live schematic reagents for an exact Blizzard recipeID (spell id on WoW Forever).
+local function SchematicReagents(rid)
+	if not rid or not (C_TradeSkillUI and type(C_TradeSkillUI.GetRecipeSchematic) == "function") then return nil end
+	local ok, sch = pcall(C_TradeSkillUI.GetRecipeSchematic, rid, false)
+	if not (ok and type(sch) == "table") then return nil end
+	local list = {}
+	if type(sch.reagentSlotSchematics) == "table" then
+		for _, slot in ipairs(sch.reagentSlotSchematics) do
+			if slot.required ~= false and type(slot.reagents) == "table" and slot.reagents[1] and slot.reagents[1].itemID then
+				list[#list + 1] = { id = slot.reagents[1].itemID, qty = tonumber(slot.quantityRequired) or 1 }
+			end
+		end
+	end
+	return sch, list
+end
+
 function CQ:ResolveRecipe(recipeOrId)
 	local id, recipeId, spell, name, prof, icon, mats, yield
+	local blizzardID
 	if type(recipeOrId) == "table" then
 		id = tonumber(recipeOrId.id or recipeOrId.itemID or recipeOrId.outputItemID)
 		recipeId = tonumber(recipeOrId.recipeId or recipeOrId.recipeID)
@@ -204,80 +449,125 @@ function CQ:ResolveRecipe(recipeOrId)
 		prof = recipeOrId.prof or recipeOrId.profession
 		icon = recipeOrId.icon
 		mats = recipeOrId.mats or recipeOrId.matsDetail
-		yield = tonumber(recipeOrId.yield) or 1
+		yield = tonumber(recipeOrId.yield or recipeOrId.craftQty)
+		blizzardID = tonumber(recipeOrId.recipeID) -- Blizzard recipeID field only (spell id)
 	else
 		id = tonumber(recipeOrId)
 	end
+	if spell and spell <= 0 then spell = nil end
 
-	-- Enrich from Engine / CraftsTab if available
-	local E = NS.Engine
-	if E and not E.ready and E.Build then pcall(E.Build, E) end
-	local found
-	if E then
-		-- Match in priority order so an internal UmbralData row id (r.recipeId) can never shadow
-		-- another recipe: output item id, explicit spell, name, then internal row id, and only
-		-- last the WoW spell id passed in Blizzard's recipeID field (profession window selection).
-		local lists = { E.crafts or {}, E.cooldowns or {} }
-		local function scan(pred)
-			for _, list in ipairs(lists) do
-				for i = 1, #list do
-					if pred(list[i]) then return list[i] end
-				end
-			end
-			return nil
-		end
-		if id then found = scan(function(r) return r.id == id end) end
-		if not found and spell then found = scan(function(r) return r.spell == spell end) end
-		if not found and name then found = scan(function(r) return r.name == name or r.prodName == name end) end
-		if not found and recipeId then found = scan(function(r) return r.recipeId == recipeId end) end
-		if not found and recipeId and not id then found = scan(function(r) return r.spell == recipeId end) end
-	end
+	local found, identityGiven = FindEngineRecipe(id, recipeId, spell, name, prof)
 	if found then
+		-- The matched recipe defines identity; never keep ids from a different recipe.
 		id = id or found.id
-		recipeId = recipeId or found.recipeId
-		spell = spell or found.spell
-		name = name or found.name
-		prof = prof or found.prof
+		recipeId = found.recipeId or recipeId
+		spell = (found.spell and found.spell > 0) and found.spell or spell
+		name = found.name or name
+		prof = (found.prof and found.prof ~= "") and found.prof or prof
 		icon = icon or found.icon
-		mats = mats or found.mats or found.matsDetail
-		yield = yield or found.yield or 1
+		local fm = found.mats or found.matsDetail
+		if fm and #fm > 0 then mats = fm end
+		yield = yield or tonumber(found.yield or found.craftQty)
 	end
 
-	-- Enrich from C_TradeSkillUI schematic if reagents still missing
-	if (not mats or #mats == 0) and recipeId and C_TradeSkillUI and type(C_TradeSkillUI.GetRecipeSchematic) == "function" then
-		local ok, sch = pcall(C_TradeSkillUI.GetRecipeSchematic, recipeId, false)
-		if ok and type(sch) == "table" then
-			id = id or tonumber(sch.outputItemID)
-			name = name or sch.name
-			icon = icon or sch.icon
-			yield = yield or tonumber(sch.quantityMin) or 1
-			if type(sch.reagentSlotSchematics) == "table" then
-				local list = {}
-				for _, slot in ipairs(sch.reagentSlotSchematics) do
-					if slot.required ~= false and type(slot.reagents) == "table" and slot.reagents[1] and slot.reagents[1].itemID then
-						list[#list + 1] = {
-							id = slot.reagents[1].itemID,
-							qty = tonumber(slot.quantityRequired) or 1,
-						}
-					end
+	-- Enrich from C_TradeSkillUI schematic if reagents still missing. Use the exact Blizzard
+	-- recipeID when the caller passed one, otherwise the resolved spell.
+	if (not mats or #mats == 0) then
+		local tryIds = {}
+		if blizzardID then tryIds[#tryIds + 1] = blizzardID end
+		if spell and spell ~= blizzardID then tryIds[#tryIds + 1] = spell end
+		if not found and not spell and recipeId and recipeId ~= blizzardID then tryIds[#tryIds + 1] = recipeId end
+		for _, rid in ipairs(tryIds) do
+			local sch, list = SchematicReagents(rid)
+			if sch then
+				id = id or tonumber(sch.outputItemID)
+				if not found then name = name or sch.name end
+				icon = icon or sch.icon
+				yield = yield or tonumber(sch.quantityMin)
+				if list and #list > 0 then
+					mats = list
+					spell = spell or rid
+					break
 				end
-				if #list > 0 then mats = list end
 			end
 		end
 	end
 
 	if not id then return nil end
-	name, icon = ItemNameAndIcon(id, name, icon)
+	local dispName, dispIcon = ItemNameAndIcon(id, name, icon)
+	-- Keep the recipe name (e.g. "Transmute: Iron to Gold") instead of the product item name.
+	if name and name ~= "" then dispName = name end
 	return {
 		id = id,
 		recipeId = recipeId,
 		spell = spell,
-		name = name,
+		name = dispName,
 		prof = prof or "Craft",
-		icon = icon,
+		icon = dispIcon or icon,
 		mats = mats or {},
 		yield = (yield and yield > 0) and yield or 1,
+		resolved = found ~= nil,
+		identityGiven = identityGiven,
 	}
+end
+
+-- Stable identity for a queued entry: resolved spell, else resolved row id, else output item.
+function CQ:QueueKey(entry)
+	if type(entry) ~= "table" then
+		local n = tonumber(entry)
+		return n and ("i:" .. n) or nil
+	end
+	local r = self:ResolveRecipe(entry)
+	if r then
+		if r.spell then return "s:" .. r.spell end
+		if r.recipeId then return "r:" .. r.recipeId end
+		if r.id then return "i:" .. r.id end
+	end
+	if entry.spell then return "s:" .. entry.spell end
+	if entry.recipeId then return "r:" .. entry.recipeId end
+	if entry.id then return "i:" .. entry.id end
+	return nil
+end
+
+-- Finds queue entries addressed by a queue row / entry table (exact recipe) or by a bare
+-- output item id (legacy callers: every entry producing that item).
+local function MatchEntries(q, ref)
+	local hits = {}
+	if type(ref) == "table" then
+		local key = CQ:QueueKey(ref)
+		for i, entry in ipairs(q) do
+			if CQ:QueueKey(entry) == key then hits[#hits + 1] = i end
+		end
+		if #hits == 0 and ref.id then
+			for i, entry in ipairs(q) do
+				if entry.id == tonumber(ref.id) then hits[#hits + 1] = i end
+			end
+			if #hits > 1 then hits = { hits[1] } end
+		end
+	else
+		local itemID = tonumber(ref)
+		if not itemID then return hits end
+		for i, entry in ipairs(q) do
+			if entry.id == itemID then hits[#hits + 1] = i end
+		end
+	end
+	return hits
+end
+
+-- Rewrites saved entries so recipeId / spell / name / prof describe the recipe they resolve to
+-- (repairs entries saved by the old output-item lookup). Safe to call repeatedly.
+function CQ:NormalizeQueue()
+	local q = EnsureQueueDB()
+	for _, entry in ipairs(q) do
+		local r = self:ResolveRecipe(entry)
+		if r and r.resolved then
+			entry.recipeId = r.recipeId or entry.recipeId
+			entry.spell = r.spell or entry.spell
+			if r.name then entry.name = r.name end
+			if r.prof and r.prof ~= "Craft" then entry.prof = r.prof end
+		end
+	end
+	return q
 end
 
 -- ---------------------------------------------------------------------------
@@ -287,13 +577,25 @@ function CQ:GetQueued()
 	return EnsureQueueDB()
 end
 
-function CQ:GetCount(itemID)
-	itemID = tonumber(itemID)
-	if not itemID then return 0 end
-	for _, entry in ipairs(EnsureQueueDB()) do
-		if entry.id == itemID then return tonumber(entry.count) or 0 end
+function CQ:GetCount(ref)
+	local q = EnsureQueueDB()
+	if type(ref) == "table" then
+		local key = self:QueueKey(ref)
+		local total, any = 0, false
+		for _, entry in ipairs(q) do
+			if self:QueueKey(entry) == key then total = total + (tonumber(entry.count) or 0); any = true end
+		end
+		-- No fallback to the output item: another recipe can make the same item.
+		return total
 	end
-	return 0
+	local itemID = tonumber(ref)
+	if not itemID then return 0 end
+	local total, any = 0, false
+	for _, entry in ipairs(q) do
+		if entry.id == itemID then total = total + (tonumber(entry.count) or 0); any = true end
+	end
+	if not any then return 0 end
+	return total
 end
 
 function CQ:TotalQueuedCount()
@@ -310,11 +612,15 @@ function CQ:Add(recipeOrId, qty)
 	local r = self:ResolveRecipe(recipeOrId)
 	if not r or not r.id then return false end
 	local q = EnsureQueueDB()
+	-- Dedupe by exact recipe (spell / row id), never by output item alone, so e.g.
+	-- Smelt Gold and Transmute: Iron to Gold stay separate entries with their own reagents.
+	local key = self:QueueKey({ id = r.id, recipeId = r.recipeId, spell = r.spell, name = r.name, prof = r.prof })
 	for _, entry in ipairs(q) do
-		if entry.id == r.id then
+		if self:QueueKey(entry) == key then
 			entry.count = (tonumber(entry.count) or 0) + qty
 			if r.recipeId then entry.recipeId = r.recipeId end
 			if r.spell then entry.spell = r.spell end
+			if r.name then entry.name = r.name end
 			if r.prof and r.prof ~= "Craft" then entry.prof = r.prof end
 			if r.icon then entry.icon = r.icon end
 			self:NotifyChanged()
@@ -334,37 +640,38 @@ function CQ:Add(recipeOrId, qty)
 	return true
 end
 
-function CQ:SetQty(itemID, qty)
-	itemID = tonumber(itemID)
+-- ref: queue row / entry table (exact recipe) or bare output item id (legacy).
+function CQ:SetQty(ref, qty)
 	qty = floor(tonumber(qty) or 0)
-	if not itemID then return false end
-	if qty <= 0 then return self:Remove(itemID) end
+	if type(ref) ~= "table" and not tonumber(ref) then return false end
+	if qty <= 0 then return self:Remove(ref) end
 	local q = EnsureQueueDB()
-	for _, entry in ipairs(q) do
-		if entry.id == itemID then
-			entry.count = qty
-			self:NotifyChanged()
-			return true
-		end
+	local hits = MatchEntries(q, ref)
+	if #hits > 0 then
+		q[hits[1]].count = qty
+		self:NotifyChanged()
+		return true
 	end
-	return self:Add(itemID, qty)
+	return self:Add(ref, qty)
 end
 
-function CQ:Remove(itemID)
-	itemID = tonumber(itemID)
-	if not itemID then return false end
+function CQ:Remove(ref)
+	if type(ref) ~= "table" and not tonumber(ref) then return false end
 	local q = EnsureQueueDB()
-	for i = #q, 1, -1 do
-		if q[i].id == itemID then
-			table.remove(q, i)
-			self:NotifyChanged()
-			return true
-		end
-	end
-	return false
+	local hits = MatchEntries(q, ref)
+	if #hits == 0 then return false end
+	-- bare item id keeps legacy behaviour (removes every entry producing that item);
+	-- a row table removes only that exact recipe.
+	if type(ref) == "table" then hits = { hits[1] } end
+	table.sort(hits)
+	for i = #hits, 1, -1 do table.remove(q, hits[i]) end
+	self:NotifyChanged()
+	return true
 end
 
 function CQ:Clear()
+	wipe(self.sessionBought)
+	self.pendingPurchase = nil
 	local q = EnsureQueueDB()
 	local d = CQ.DirectDB and CQ.DirectDB() or {}
 	if #q == 0 and next(d) == nil then return false end
@@ -372,6 +679,8 @@ function CQ:Clear()
 	for k in pairs(d) do d[k] = nil end
 	self.lastSearched = nil
 	self.searchCycleIdx = 0
+	wipe(self.sessionBought)
+	self.pendingPurchase = nil
 	self:NotifyChanged()
 	return true
 end
@@ -380,8 +689,11 @@ end
 -- Reagent Summary & Profit Calculation
 -- ---------------------------------------------------------------------------
 function CQ:GetCraftableCount(entry)
-	-- First try live C_TradeSkillUI when profession window is open
-	local rid = entry.recipeId
+	-- First try live C_TradeSkillUI when profession window is open.
+	-- Blizzard's recipeID is the WoW spell id, so ask with the resolved spell first
+	-- (entry.recipeId may be the UmbralData row id).
+	local resolved = self:ResolveRecipe(entry)
+	local rid = (resolved and resolved.spell) or entry.spell or entry.recipeId
 	if rid and C_TradeSkillUI and type(C_TradeSkillUI.GetRecipeInfo) == "function" then
 		local ok, info = pcall(C_TradeSkillUI.GetRecipeInfo, rid)
 		if ok and type(info) == "table" and type(info.numAvailable) == "number" then
@@ -389,7 +701,7 @@ function CQ:GetCraftableCount(entry)
 		end
 	end
 	-- Fallback: compute from reagents in bags
-	local r = self:ResolveRecipe(entry)
+	local r = resolved
 	if not r or not r.mats or #r.mats == 0 then return 0 end
 	local avail
 	for _, m in ipairs(r.mats) do
@@ -405,7 +717,7 @@ function CQ:GetCraftableCount(entry)
 end
 
 function CQ:GetReagentSummary()
-	local q = EnsureQueueDB()
+	local q = self:NormalizeQueue()
 	local recipes = {}
 	local byMat = {}
 	local totalProfit = 0
@@ -506,8 +818,13 @@ function CQ:GetReagentSummary()
 		reagents[#reagents + 1] = agg
 	end
 	table.sort(reagents, function(a, b)
+		-- Fulfilled materials (have >= need) always sink below everything still missing,
+		-- vendor items included. Within each group the old order stays: AH items first,
+		-- then by cost descending, then by name.
+		local aDone = (a.have or 0) >= (a.need or 0)
+		local bDone = (b.have or 0) >= (b.need or 0)
+		if aDone ~= bDone then return bDone end
 		if a.isVendor ~= b.isVendor then return not a.isVendor end
-		if (a.toBuy > 0) ~= (b.toBuy > 0) then return a.toBuy > 0 end
 		if a.totalCost ~= b.totalCost then return a.totalCost > b.totalCost end
 		return (a.name or "") < (b.name or "")
 	end)
@@ -573,6 +890,7 @@ local function OffBuyTab(ah)
 end
 
 -- Pre-fills the Auction House / Auctionator buy quantity input with qty so the user only needs to click Buy.
+local NotifyCommodityQuantityChanged -- defined just below PrefillBuyQuantity
 function CQ:PrefillBuyQuantity(qty)
 	qty = floor(tonumber(qty) or 0)
 	if qty <= 0 then return false end
@@ -582,6 +900,11 @@ function CQ:PrefillBuyQuantity(qty)
 	local cbf = ah and ah.CommoditiesBuyFrame
 	local bd = cbf and cbf.BuyDisplay
 	local qi = bd and bd.QuantityInput
+	local focusBox = qi and (qi.InputBox or qi.EditBox)
+	if focusBox and focusBox.HasFocus then
+		local okF, focused = pcall(focusBox.HasFocus, focusBox)
+		if okF and focused then return false end
+	end
 	if qi then
 		if type(qi.SetQuantity) == "function" then
 			local ok = pcall(qi.SetQuantity, qi, qty)
@@ -595,6 +918,12 @@ function CQ:PrefillBuyQuantity(qty)
 			elseif type(box.SetText) == "function" then
 				local ok = pcall(box.SetText, box, tostring(qty))
 				if ok then filled = true end
+			end
+		end
+		if filled then
+			self.lastPrefill = { qty = qty, at = Clock() }
+			if not NotifyCommodityQuantityChanged(bd, qi, qty) then
+				self.priceRefreshPending = true
 			end
 		end
 	end
@@ -612,6 +941,63 @@ function CQ:PrefillBuyQuantity(qty)
 		end
 	end
 	return filled
+end
+
+-- Blizzard only recalculates Unit/Total Price when the quantity box changes from USER input:
+-- AuctionHouseQuantityInputBoxMixin:OnTextChanged(userInput) calls inputChangedCallback only if
+-- userInput is true, which triggers CommoditiesQuantitySelectionChanged ->
+-- BuyDisplay:SetQuantitySelected(qty) -> AggregateSearchResultsByQuantity -> SetPrice.
+-- A programmatic SetNumber leaves Total Price stuck at the old quantity's price, so replay
+-- that same path after auto-filling.
+function NotifyCommodityQuantityChanged(bd, qi, qty)
+	if not bd then return false end
+	-- Before results load, SetQuantitySelected would price the buy at 0; wait for results instead.
+	if bd.resultsLoaded == false then return false end
+	local box = qi and (qi.InputBox or qi.EditBox)
+	local cb = (box and box.inputChangedCallback) or (qi and qi.inputChangedCallback)
+	if type(cb) == "function" then
+		if pcall(cb) then return true end
+	end
+	if box and type(box.GetScript) == "function" then
+		local okS, handler = pcall(box.GetScript, box, "OnTextChanged")
+		if okS and type(handler) == "function" then
+			if pcall(handler, box, true) then return true end
+		end
+	end
+	if type(bd.SetQuantitySelected) == "function" then
+		if pcall(bd.SetQuantitySelected, bd, qty) then return true end
+	end
+	local ah = rawget(_G, "AuctionHouseFrame")
+	local ev = rawget(_G, "AuctionHouseFrameMixin")
+	ev = ev and ev.Event and ev.Event.CommoditiesQuantitySelectionChanged
+	if ah and ev ~= nil and type(ah.TriggerEvent) == "function" then
+		if pcall(ah.TriggerEvent, ah, ev, qty) then return true end
+	end
+	return false
+end
+
+function CQ:RefreshCommodityBuyPrice(qty)
+	local ah = rawget(_G, "AuctionHouseFrame")
+	local cbf = ah and ah.CommoditiesBuyFrame
+	local bd = cbf and cbf.BuyDisplay
+	if not bd then return false end
+	local qi = bd.QuantityInput
+	local box = qi and (qi.InputBox or qi.EditBox)
+	-- Always reprice whatever is in the box now. Never write the old auto-fill quantity back.
+	local current = (qi and type(qi.GetQuantity) == "function" and select(2, pcall(qi.GetQuantity, qi)))
+		or (box and box.GetNumber and box:GetNumber()) or qty
+	current = floor(tonumber(current) or 0)
+	if current <= 0 then return false end
+	if box and box.HasFocus then
+		local okF, focused = pcall(box.HasFocus, box)
+		-- While the user is typing, don't replay SetQuantitySelected (it can rewrite the box).
+		if okF and focused then
+			local cb = (box and box.inputChangedCallback) or (qi and qi.inputChangedCallback)
+			if type(cb) == "function" then return pcall(cb) and true or false end
+			return false
+		end
+	end
+	return NotifyCommodityQuantityChanged(bd, qi, current)
 end
 
 function CQ:SelectCheapestClassicAuction(itemID, maxQty)
@@ -679,13 +1065,32 @@ end
 function CQ:TryApplyPrefill(eventItemID)
 	local pp = self.pendingPrefill
 	if not pp then return false end
+	-- One write per shopping-list click. Later result/price events must not put Need back.
+	if pp.applied then self.pendingPrefill = nil; return false end
 	if Clock() > (pp.expires or 0) then self.pendingPrefill = nil; return false end
 	eventItemID = tonumber(eventItemID)
 	if eventItemID and eventItemID ~= pp.itemID then return false end
 	local shownID, shown = DisplayedCommodityItemID()
 	if not shown or shownID ~= pp.itemID then return false end
+	local ah = rawget(_G, "AuctionHouseFrame")
+	local bd = ah and ah.CommoditiesBuyFrame and ah.CommoditiesBuyFrame.BuyDisplay
+	local qi = bd and bd.QuantityInput
+	local box = qi and (qi.InputBox or qi.EditBox)
+	if box and box.HasFocus then
+		local okF, focused = pcall(box.HasFocus, box)
+		if okF and focused then
+			-- User is typing: leave their number alone and stop retrying this click.
+			pp.applied = true
+			self.pendingPrefill = nil
+			return false
+		end
+	end
 	local ok = self:PrefillBuyQuantity(pp.qty)
-	if ok then self.pendingPrefill = nil end
+	if ok then
+		pp.applied = true
+		self.pendingPrefill = nil
+		self.pendingAutoFill = { itemID = pp.itemID, qty = pp.qty, applied = true }
+	end
 	return ok
 end
 
@@ -840,18 +1245,39 @@ end
 function CQ:CraftRecipeEntry(entry, numToCraft)
 	if not entry then return false end
 	numToCraft = max(1, floor(tonumber(numToCraft) or 1))
-	-- Modern C_TradeSkillUI.CraftRecipe
-	if entry.recipeId and C_TradeSkillUI and type(C_TradeSkillUI.CraftRecipe) == "function" then
+	-- Craft the exact queued recipe: Blizzard's recipeID is the WoW spell id on WoW Forever.
+	local resolved = self:ResolveRecipe(entry)
+	if resolved then
+		entry = {
+			id = entry.id or resolved.id,
+			recipeId = resolved.recipeId or entry.recipeId,
+			spell = resolved.spell or entry.spell,
+			name = resolved.name or entry.name,
+			prof = resolved.prof or entry.prof,
+		}
+	end
+	-- Blizzard's recipeID is the WoW spell id. Prefer the live id (validated against
+	-- C_TradeSkillUI.GetRecipeInfo / GetAllRecipeIDs) so a stored UmbralData row id never
+	-- gets passed to CraftRecipe.
+	local craftID, liveInfo = self:ResolveLiveRecipeID(entry)
+	craftID = craftID or entry.spell or entry.recipeId
+	-- Modern C_TradeSkillUI.CraftRecipe (same call Blizzard's Create / Create All use:
+	-- C_TradeSkillUI.CraftRecipe(recipeID, count, craftingReagentInfos, ...))
+	if craftID and C_TradeSkillUI and type(C_TradeSkillUI.CraftRecipe) == "function" then
 		self.pendingCraft = {
 			id = entry.id,
 			recipeId = entry.recipeId,
-			spell = entry.spell or entry.recipeId,
+			spell = craftID,
 			startedAt = Clock(),
 			lastDecAt = 0,
 		}
-		local ok = pcall(C_TradeSkillUI.CraftRecipe, entry.recipeId, numToCraft)
-		if ok then return true end
+		local ok, err = pcall(C_TradeSkillUI.CraftRecipe, craftID, numToCraft)
+		if ok then
+			self.lastCraftError = nil
+			return true
+		end
 		self.pendingCraft = nil
+		self.lastCraftError = tostring(err)
 	end
 	-- Classic DoTradeSkill fallback
 	if type(GetNumTradeSkills) == "function" and type(DoTradeSkill) == "function" then
@@ -862,7 +1288,11 @@ function CQ:CraftRecipeEntry(entry, numToCraft)
 				if ok and stype ~= "header" then
 					local link = type(GetTradeSkillItemLink) == "function" and select(2, pcall(GetTradeSkillItemLink, i)) or nil
 					local id = type(link) == "string" and tonumber(link:match("item:(%d+)")) or nil
-					if id == entry.id or (sname and entry.name and sname == entry.name) then
+					-- Prefer the recipe name: several recipes can share an output item
+					-- (Smelt Gold vs Transmute: Iron to Gold both make Gold Bar).
+					local nameMatch = sname and entry.name and sname == entry.name
+					local idMatch = id == entry.id and not (sname and entry.name and sname ~= entry.name and entry.spell)
+					if nameMatch or idMatch then
 						self.pendingCraft = {
 							id = entry.id,
 							recipeId = entry.recipeId,
@@ -882,48 +1312,258 @@ function CQ:CraftRecipeEntry(entry, numToCraft)
 	return false
 end
 
+-- Live Blizzard recipeID (WoW spell id) for a queued entry.
+-- Checks the resolved spell first, then the stored ids, accepting an id only when
+-- C_TradeSkillUI.GetRecipeInfo knows it and its name matches the queued recipe (UmbralData row
+-- ids share numbers with spell ids). Falls back to scanning C_TradeSkillUI.GetAllRecipeIDs by name.
+local function LiveRecipeInfo(rid)
+	if not rid or not (C_TradeSkillUI and type(C_TradeSkillUI.GetRecipeInfo) == "function") then return nil end
+	local ok, info = pcall(C_TradeSkillUI.GetRecipeInfo, rid)
+	if ok and type(info) == "table" then return info end
+	return nil
+end
+
+-- Cache of the open profession's live Blizzard recipes (name -> recipeID), built once from
+-- C_TradeSkillUI.GetAllRecipeIDs and reused. Invalidated on TRADE_SKILL_SHOW /
+-- TRADE_SKILL_DATA_SOURCE_CHANGED, or on TRADE_SKILL_LIST_UPDATE when the recipe count changes.
+function CQ:InvalidateLiveRecipes()
+	self.liveRecipeByName = nil
+	self.liveRecipeCount = nil
+end
+
+function CQ:CheckLiveRecipeCount()
+	if not self.liveRecipeByName then return end
+	if not (C_TradeSkillUI and type(C_TradeSkillUI.GetAllRecipeIDs) == "function") then return end
+	local ok, ids = pcall(C_TradeSkillUI.GetAllRecipeIDs)
+	if not ok or type(ids) ~= "table" or #ids ~= self.liveRecipeCount then
+		self:InvalidateLiveRecipes()
+	end
+end
+
+local function LiveRecipeMap()
+	if CQ.liveRecipeByName then return CQ.liveRecipeByName end
+	if not (C_TradeSkillUI and type(C_TradeSkillUI.GetAllRecipeIDs) == "function") then return nil end
+	local ok, ids = pcall(C_TradeSkillUI.GetAllRecipeIDs)
+	if not ok or type(ids) ~= "table" then return nil end
+	local map = {}
+	for _, rid in ipairs(ids) do
+		local info = LiveRecipeInfo(rid)
+		local nm = info and NormName(info.name)
+		if nm and not map[nm] then
+			map[nm] = { id = tonumber(info.recipeID) or tonumber(rid), info = info }
+		end
+	end
+	CQ.liveRecipeByName = map
+	CQ.liveRecipeCount = #ids
+	return map
+end
+CQ.LiveRecipeMap = LiveRecipeMap
+
+function CQ:ResolveLiveRecipeID(entry)
+	if type(entry) ~= "table" then return nil end
+	local resolved = self:ResolveRecipe(entry)
+	local wantName = NormName((resolved and resolved.name) or entry.name)
+	local hasAPI = C_TradeSkillUI and type(C_TradeSkillUI.GetRecipeInfo) == "function"
+	local cands, seen = {}, {}
+	local function add(v)
+		v = tonumber(v)
+		if v and v > 0 and not seen[v] then seen[v] = true; cands[#cands + 1] = v end
+	end
+	add(resolved and resolved.spell)
+	add(entry.spell)
+	add(entry.recipeID) -- Blizzard recipeID field, when a caller stored it
+	add(resolved and resolved.recipeId)
+	add(entry.recipeId)
+	if hasAPI then
+		for _, rid in ipairs(cands) do
+			local info = LiveRecipeInfo(rid)
+			if info then
+				local nm = NormName(info.name)
+				if not wantName or not nm or nm == wantName then
+					return tonumber(info.recipeID) or rid, info
+				end
+			end
+		end
+		if wantName then
+			local map = LiveRecipeMap()
+			local hit = map and map[wantName]
+			if hit then return hit.id, hit.info end
+		end
+		-- Nothing live matched: still hand back the resolved spell (never a bare row id when a spell exists).
+	end
+	return (resolved and resolved.spell) or entry.spell or cands[1], nil
+end
+
+local function CraftMsg(msg)
+	if NS.Print then NS.Print(msg) end
+end
+
+-- Profession currently open in the profession window (nil when unknown).
+local function OpenProfessionName()
+	if C_TradeSkillUI and type(C_TradeSkillUI.GetBaseProfessionInfo) == "function" then
+		local ok, info = pcall(C_TradeSkillUI.GetBaseProfessionInfo)
+		if ok and type(info) == "table" and type(info.professionName) == "string" and info.professionName ~= "" then
+			return info.professionName
+		end
+	end
+	return nil
+end
+
+-- First queued recipe that is craftable now, preferring recipes of the open profession.
+function CQ:FindReadyRecipeForOpenProfession()
+	local openProf = OpenProfessionName()
+	local sum = self:GetReagentSummary()
+	local firstReady, firstAny, otherProf
+	for _, r in ipairs(sum.recipes) do
+		if (r.count or 0) > 0 then
+			firstAny = firstAny or r
+			if (r.craftable or 0) > 0 then
+				firstReady = firstReady or r
+				if not openProf or not r.prof or r.prof == "Craft" or r.prof == openProf then
+					return r
+				end
+				otherProf = otherProf or r
+			end
+		end
+	end
+	return nil, firstReady or firstAny, otherProf
+end
+
+local function PlayerIsCasting()
+	if type(UnitCastingInfo) == "function" then
+		local ok, name = pcall(UnitCastingInfo, "player")
+		if ok and name then return true end
+	end
+	if type(UnitChannelInfo) == "function" then
+		local ok, name = pcall(UnitChannelInfo, "player")
+		if ok and name then return true end
+	end
+	return false
+end
+
+local function CraftFromQueue(self, all)
+	if not ProfessionWindowOpen() then
+		CraftMsg("Open your profession window to craft from the queue.")
+		return false
+	end
+	local r, any, other = self:FindReadyRecipeForOpenProfession()
+	if not r then
+		if other then
+			CraftMsg("Open " .. tostring(other.prof) .. " to craft " .. tostring(other.name) .. ".")
+		elseif any then
+			CraftMsg("Nothing in the queue is craftable right now (materials missing).")
+		else
+			CraftMsg("The craft queue is empty.")
+		end
+		return false
+	end
+	local n = 1
+	if all then
+		local craftable = r.craftable or 0
+		local _, info = self:ResolveLiveRecipeID(r)
+		if info and type(info.numAvailable) == "number" then craftable = max(0, floor(info.numAvailable)) end
+		n = min(r.count or 1, craftable)
+		if n <= 0 then
+			CraftMsg("Nothing in the queue is craftable right now (materials missing).")
+			return false
+		end
+	end
+	-- Clicking again while a craft is still casting would interrupt / fail it: ignore cleanly.
+	if PlayerIsCasting() then
+		return false
+	end
+	-- One hardware click = one CraftRecipe call with the full count (WoW blocks extra casts per click).
+	local ok = self:CraftRecipeEntry(r, n)
+	if not ok then
+		CraftMsg("Could not craft " .. tostring(r.name) .. (self.lastCraftError and (" (" .. self.lastCraftError .. ")") or "") .. ".")
+	end
+	return ok
+end
+
 function CQ:CraftNext()
-	local r = self:FindReadyRecipe()
-	if not r then return false end
-	return self:CraftRecipeEntry(r, 1)
+	return CraftFromQueue(self, false)
 end
 
 function CQ:CraftAll()
-	local r = self:FindReadyRecipe()
-	if not r then return false end
-	local n = min(r.count or 1, r.craftable or 0)
-	if n <= 0 then return false end
-	return self:CraftRecipeEntry(r, n)
+	return CraftFromQueue(self, true)
 end
 
 -- Auto-decrement queued count when a craft finishes (deduped so multiple events never double-decrement)
-function CQ:OnCraftCompleted(itemID, spellID)
+--
+-- One finished craft can raise both TRADE_SKILL_ITEM_CRAFTED_RESULT (itemID, no spell) and
+-- UNIT_SPELLCAST_SUCCEEDED (spell, no item). Those used to produce different dedupe keys
+-- ("item:" vs "item:spell"), so a single craft could decrement the queue twice. A completion that
+-- arrives within 0.25s of the previous decrement and does not name a different spell is now
+-- treated as the same craft. Two different recipes crafted back to back (Smelt Gold, then
+-- Transmute: Iron to Gold) still both count.
+function CQ:OnCraftCompleted(itemID, spellID, spellName)
 	local now = Clock()
 	local pc = self.pendingCraft
-	-- Guard against duplicate firing within 0.25s from both TRADE_SKILL_ITEM_CRAFTED_RESULT and UNIT_SPELLCAST_SUCCEEDED
-	if self.lastAutoDecAt and (now - self.lastAutoDecAt) < 0.25 and self.lastAutoDecId == (itemID or (pc and pc.id)) then
-		return false
+	spellID = tonumber(spellID)
+	if not spellID and type(spellName) == "string" then
+		local map = LiveRecipeMap()
+		local hit = map and map[NormName(spellName)]
+		if hit then spellID = hit.id end
+	end
+	if self.lastAutoDecAt and (now - self.lastAutoDecAt) < 0.25 then
+		local prevSpell = self.lastAutoDecSpell
+		if not spellID or not prevSpell or spellID == prevSpell then
+			return false
+		end
 	end
 	local q = EnsureQueueDB()
-	local target
-	for _, entry in ipairs(q) do
-		if (itemID and entry.id == itemID)
-			or (spellID and (entry.spell == spellID or entry.recipeId == spellID))
-			or (pc and entry.id == pc.id) then
-			target = entry
-			break
+	-- Prefer the exact recipe (spell) over the output item, which can be shared by
+	-- several queued recipes (e.g. Smelt Gold + Transmute: Iron to Gold).
+	local target, matchedBySpell
+	local wantSpell = spellID or (pc and pc.spell)
+	if wantSpell then
+		for _, entry in ipairs(q) do
+			local r = self:ResolveRecipe(entry)
+			if (r and r.spell == wantSpell) or entry.spell == wantSpell or entry.recipeId == wantSpell then
+				target = entry
+				matchedBySpell = true
+				break
+			end
+		end
+	end
+	if not target and pc and pc.spell and pc.spell ~= wantSpell then
+		for _, entry in ipairs(q) do
+			local r = self:ResolveRecipe(entry)
+			if r and r.spell == pc.spell then target = entry; break end
+		end
+	end
+	-- Output-item fallback only for the craft we started, or for a crafted-result event that
+		-- carries the item. An unrelated player spell must never decrement the queue by item.
+	if not target and (itemID or (pc and not spellID)) then
+		for _, entry in ipairs(q) do
+			if (itemID and entry.id == itemID) or (pc and not spellID and entry.id == pc.id) then
+				target = entry
+				break
+			end
 		end
 	end
 	if not target then return false end
+	-- A spell that is not the queued craft we started, and that we cannot tie to the queue by
+		-- spell, is ignored (e.g. a non-craft spell cast while a queue craft is pending).
+	if pc and spellID and pc.spell and spellID ~= pc.spell and not matchedBySpell then
+		local r = self:ResolveRecipe(target)
+		if not (r and r.spell == pc.spell) then return false end
+	end
 	self.lastAutoDecAt = now
 	self.lastAutoDecId = target.id
+	self.lastAutoDecSpell = spellID or (pc and pc.spell) or (self:ResolveRecipe(target) or {}).spell
+	self.lastAutoDecKey = tostring(itemID or (pc and pc.id)) .. ":" .. tostring(spellID or "")
 	local remaining = (tonumber(target.count) or 1) - 1
+	-- Update the queue data now, but redraw visible panels once through the coalesced refresh
+	-- instead of synchronously rebuilding every panel inside the craft event.
+	self.deferNotify = true
 	if remaining <= 0 then
-		self:Remove(target.id)
+		self:Remove(target)
 		if pc and pc.id == target.id then self.pendingCraft = nil end
 	else
-		self:SetQty(target.id, remaining)
+		self:SetQty(target, remaining)
 	end
+	self.deferNotify = nil
 	return true
 end
 
@@ -1001,11 +1641,67 @@ end
 -- 1) Docked Auction House Shopping List Panel
 -- ---------------------------------------------------------------------------
 local AH_W = 336
-local AH_RECIPE_MAX = 4
+local AH_RECIPE_MAX = 5    -- visible Craft Queue recipe rows before the list scrolls
+local AH_RECIPE_H = 21
 local AH_ROW_MAX = 40   -- pool; visible count follows the panel height
 local AH_ROW_H = 21
 local AH_LIST_TOP = -120
 local AH_FOOTER_H = 80
+
+-- Reagent table columns (x offset + width inside a row of width AH_W - 24 = 312).
+-- Need ends at 218 and Cost starts at 224, so a 3-digit Need never touches the cost text.
+local AH_COL_HAVE_X, AH_COL_HAVE_W = 148, 34
+local AH_COL_NEED_X, AH_COL_NEED_W = 184, 34
+local AH_COL_COST_X, AH_COL_COST_W = 224, 72   -- right edge 296, clear of the row's x button (298+)
+local AH_GREY = "|cff777777"
+
+-- Slim scrollbar: subtle dark track + proportional warm gold thumb. Hidden when everything fits.
+local function CreateSlimScrollBar(parent)
+	local bar = CreateFrame("Frame", nil, parent)
+	bar:SetWidth(5)
+	if bar.SetFrameLevel and parent.GetFrameLevel then bar:SetFrameLevel((parent:GetFrameLevel() or 1) + 8) end
+	local track = bar:CreateTexture(nil, "BACKGROUND")
+	track:SetAllPoints()
+	track:SetColorTexture(0.03, 0.025, 0.02, 0.85)
+	bar.track = track
+	local edge = bar:CreateTexture(nil, "BORDER")
+	edge:SetAllPoints()
+	edge:SetColorTexture(0.79, 0.64, 0.42, 0.18)
+	local thumb = bar:CreateTexture(nil, "ARTWORK")
+	thumb:SetWidth(5)
+	thumb:SetColorTexture(0.86, 0.70, 0.40, 0.95)
+	bar.thumb = thumb
+	bar:Hide()
+	return bar
+end
+
+-- total rows, visible rows, current offset. Thumb height = visible/total of the track,
+-- thumb position = offset / (total - visible) of the remaining track.
+local function UpdateSlimScrollBar(bar, total, visible, offset, trackH)
+	if not bar then return end
+	total = total or 0
+	visible = visible or 0
+	if visible <= 0 or total <= visible then
+		bar.thumbFrac, bar.thumbPos = nil, nil
+		bar:Hide()
+		return
+	end
+	if trackH and trackH > 0 then bar:SetHeight(trackH) end
+	local h = trackH or (bar.GetHeight and bar:GetHeight()) or 0
+	if not h or h <= 0 then h = visible * 20 end
+	local thumbH = max(12, floor(h * visible / total + 0.5))
+	if thumbH > h then thumbH = h end
+	local maxOff = total - visible
+	local frac = maxOff > 0 and min(1, max(0, (offset or 0) / maxOff)) or 0
+	local y = -floor((h - thumbH) * frac + 0.5)
+	bar.thumb:ClearAllPoints()
+	bar.thumb:SetHeight(thumbH)
+	bar.thumb:SetPoint("TOP", bar, "TOP", 0, y)
+	bar.thumbH, bar.thumbY = thumbH, y
+	bar.thumbFrac = visible / total
+	bar.thumbPos = frac
+	bar:Show()
+end
 
 function CQ:PlaceAHToggle()
 	local b = self.ahToggleBtn
@@ -1054,7 +1750,7 @@ function CQ:CreateAHPanel()
 	f:SetPoint("BOTTOMLEFT", house, "BOTTOMRIGHT", 6, 0)
 	if not (house.GetHeight and (house:GetHeight() or 0) > 0) then f:SetHeight(430) end
 	f:EnableMouseWheel(true)
-	f:SetScript("OnMouseWheel", function(_, delta) CQ:ScrollAHReagents(-delta) end)
+	f:SetScript("OnMouseWheel", function(_, delta) CQ:OnAHPanelWheel(delta) end)
 	f:SetScript("OnSizeChanged", function() CQ:LayoutAHReagents() end)
 	f:EnableMouse(true)
 	if f.SetToplevel then pcall(f.SetToplevel, f, true) end
@@ -1081,6 +1777,8 @@ function CQ:CreateAHPanel()
 		local r = CreateFrame("Frame", nil, f)
 		r:SetSize(AH_W - 24, 20)
 		r:SetPoint("TOPLEFT", f, "TOPLEFT", 12, -30 - (i - 1) * 21)
+		if r.EnableMouseWheel then r:EnableMouseWheel(true) end
+		r:SetScript("OnMouseWheel", function(_, delta) CQ:ScrollAHRecipes(-delta) end)
 		local nameFs = r:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
 		nameFs:SetPoint("LEFT", r, "LEFT", 0, 0)
 		nameFs:SetWidth(164)
@@ -1099,7 +1797,7 @@ function CQ:CreateAHPanel()
 		local mf = btnMinus:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
 		mf:SetPoint("CENTER"); mf:SetText(MUTED .. "-|r")
 		btnMinus:SetScript("OnClick", function()
-			if r.entry then CQ:SetQty(r.entry.id, (r.entry.count or 1) - 1) end
+			if r.entry then CQ:SetQty(r.entry, (r.entry.count or 1) - 1) end
 		end)
 		r.btnMinus = btnMinus
 
@@ -1109,7 +1807,7 @@ function CQ:CreateAHPanel()
 		local pf = btnPlus:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
 		pf:SetPoint("CENTER"); pf:SetText(GOLD .. "+|r")
 		btnPlus:SetScript("OnClick", function()
-			if r.entry then CQ:SetQty(r.entry.id, (r.entry.count or 1) + 1) end
+			if r.entry then CQ:SetQty(r.entry, (r.entry.count or 1) + 1) end
 		end)
 		r.btnPlus = btnPlus
 
@@ -1119,12 +1817,20 @@ function CQ:CreateAHPanel()
 		local xf = btnX:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
 		xf:SetPoint("CENTER"); xf:SetText(CORAL .. "x|r")
 		btnX:SetScript("OnClick", function()
-			if r.entry then CQ:Remove(r.entry.id) end
+			if r.entry then CQ:Remove(r.entry) end
 		end)
 		r.btnX = btnX
+		for _, b in ipairs({ btnMinus, btnPlus, btnX }) do
+			if b.EnableMouseWheel then b:EnableMouseWheel(true) end
+			b:SetScript("OnMouseWheel", function(_, delta) CQ:ScrollAHRecipes(-delta) end)
+		end
 		r:Hide()
 		f.recipeRows[i] = r
 	end
+
+	f.recipeScrollBar = CreateSlimScrollBar(f)
+	f.recipeScrollBar:SetPoint("TOPRIGHT", f, "TOPRIGHT", -4, -68)
+	f.recipeScrollBar:SetHeight(AH_RECIPE_MAX * AH_RECIPE_H)
 
 	-- Table header bar (Item | Have | Need | Cost)
 	local listTop = -120
@@ -1148,10 +1854,10 @@ function CQ:CreateAHPanel()
 		fs:SetText(txt)
 		return fs
 	end
-	HdrCol("Item",  6,   146, "LEFT")
-	HdrCol("Have",  154, 38,  "RIGHT")
-	HdrCol("Need",  194, 38,  "RIGHT")
-	HdrCol("Cost",  222, 72,  "RIGHT")
+	HdrCol("Item",  6,   140, "LEFT")
+	HdrCol("Have",  AH_COL_HAVE_X, AH_COL_HAVE_W, "RIGHT")
+	HdrCol("Need",  AH_COL_NEED_X, AH_COL_NEED_W, "RIGHT")
+	HdrCol("Cost",  AH_COL_COST_X, AH_COL_COST_W, "RIGHT")
 	f.headerBar = hdr
 
 	-- Reagent rows
@@ -1176,25 +1882,30 @@ function CQ:CreateAHPanel()
 
 		local nameFs = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
 		nameFs:SetPoint("LEFT", ic, "RIGHT", 5, 0)
-		nameFs:SetWidth(126)
+		nameFs:SetWidth(118)
 		nameFs:SetJustifyH("LEFT")
 		if nameFs.SetWordWrap then nameFs:SetWordWrap(false) end
 		row.nameFs = nameFs
 
 		local haveFs = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-		haveFs:SetPoint("LEFT", row, "LEFT", 154, 0)
-		haveFs:SetWidth(38); haveFs:SetJustifyH("RIGHT")
+		haveFs:SetPoint("LEFT", row, "LEFT", AH_COL_HAVE_X, 0)
+		haveFs:SetWidth(AH_COL_HAVE_W); haveFs:SetJustifyH("RIGHT")
 		row.haveFs = haveFs
 
 		local needFs = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-		needFs:SetPoint("LEFT", row, "LEFT", 194, 0)
-		needFs:SetWidth(38); needFs:SetJustifyH("RIGHT")
+		needFs:SetPoint("LEFT", row, "LEFT", AH_COL_NEED_X, 0)
+		needFs:SetWidth(AH_COL_NEED_W); needFs:SetJustifyH("RIGHT")
 		row.needFs = needFs
 
 		local costFs = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-		costFs:SetPoint("LEFT", row, "LEFT", 222, 0)
-		costFs:SetWidth(72); costFs:SetJustifyH("RIGHT")
+		costFs:SetPoint("LEFT", row, "LEFT", AH_COL_COST_X, 0)
+		costFs:SetWidth(AH_COL_COST_W); costFs:SetJustifyH("RIGHT")
+		if costFs.SetWordWrap then costFs:SetWordWrap(false) end
+		if costFs.SetMaxLines then costFs:SetMaxLines(1) end
 		row.costFs = costFs
+
+		if row.EnableMouseWheel then row:EnableMouseWheel(true) end
+		row:SetScript("OnMouseWheel", function(_, delta) CQ:ScrollAHReagents(-delta) end)
 
 		row:SetScript("OnClick", function(self)
 			if self.reagent and not self.reagent.isVendor then
@@ -1225,6 +1936,8 @@ function CQ:CreateAHPanel()
 		row:Hide()
 		f.reagentRows[i] = row
 	end
+
+	f.reagentScrollBar = CreateSlimScrollBar(f)
 
 	-- Footer: Still to buy + Total profit + Search all / Clear list
 	local fdiv = f:CreateTexture(nil, "BORDER")
@@ -1264,18 +1977,24 @@ end
 function CQ:FillAHReagentRow(row, m)
 	row.reagent = m
 	SetIconTexture(row.icon, m.icon)
-	local done = m.toBuy == 0
-	local col = done and MUTED or (m.itemID == self.lastSearched and GOLD or WHITE)
+	local done = (m.have or 0) >= (m.need or 0) or m.toBuy == 0
+	row.fulfilled = done and true or false
+	-- Fulfilled rows: grey text, desaturated icon, dimmed row so they read as done but stay visible.
+	if row.SetAlpha then row:SetAlpha(done and 0.6 or 1) end
+	if row.icon and row.icon.SetDesaturated then row.icon:SetDesaturated(done and true or false) end
+	if row.icon and row.icon.SetAlpha then row.icon:SetAlpha(done and 0.55 or 1) end
+	local col = done and AH_GREY or (m.itemID == self.lastSearched and GOLD or WHITE)
 	local tag = ""
-	if (m.directQty or 0) > 0 then tag = MUTED .. ((m.need or 0) > m.directQty and " +shop" or " shop") .. "|r" end
+	if (m.directQty or 0) > 0 then tag = (done and AH_GREY or MUTED) .. ((m.need or 0) > m.directQty and " +shop" or " shop") .. "|r" end
 	row.nameFs:SetText(col .. m.name .. "|r" .. tag)
-	row.haveFs:SetText((done and EMERALD or WHITE) .. tostring(m.have) .. "|r")
+	row.haveFs:SetText((done and AH_GREY or EMERALD) .. tostring(m.have) .. "|r")
 	if row.btnX then row.btnX:SetShown((m.directQty or 0) > 0) end
-	row.needFs:SetText(WHITE .. tostring(m.need) .. "|r")
+	row.needFs:SetText((done and AH_GREY or WHITE) .. tostring(m.need) .. "|r")
 	if done then
-		row.costFs:SetText(EMERALD .. "done|r")
+		row.costFs:SetText(AH_GREY .. "done|r")
 	elseif m.isVendor then
-		row.costFs:SetText(MUTED .. "vendor |r" .. Money(m.totalCost))
+		-- Compact "v" tag: the old "vendor " prefix overflowed the Cost column and wrapped the coin.
+		row.costFs:SetText(MUTED .. "v |r" .. Money(m.totalCost))
 	elseif (m.unitCost or 0) > 0 then
 		row.costFs:SetText(Money(m.totalCost))
 	else
@@ -1332,6 +2051,56 @@ function CQ:LayoutAHReagents()
 			f.moreFs:Hide()
 		end
 	end
+	if f.reagentScrollBar then
+		local top = (f.listTop or AH_LIST_TOP) - 22
+		f.reagentScrollBar:ClearAllPoints()
+		f.reagentScrollBar:SetPoint("TOPRIGHT", f, "TOPRIGHT", -4, top)
+		UpdateSlimScrollBar(f.reagentScrollBar, #list, vis, off, vis * AH_ROW_H)
+	end
+end
+
+-- Mouse wheel over the Craft Queue recipe rows scrolls that list; anywhere else scrolls reagents.
+function CQ:OnAHPanelWheel(delta)
+	local f = self.ahFrame
+	if f and (self.ahRecipeOverflow or 0) > 0 then
+		local over = false
+		local function hit(fr) return fr and fr.IsShown and fr:IsShown() and fr.IsMouseOver and fr:IsMouseOver() end
+		if hit(f.craftHdr) or hit(f.recipeScrollBar) then over = true end
+		for i = 1, AH_RECIPE_MAX do
+			if hit(f.recipeRows and f.recipeRows[i]) then over = true end
+		end
+		if over then
+			self:ScrollAHRecipes(-(delta or 0))
+			return
+		end
+	end
+	self:ScrollAHReagents(-(delta or 0))
+end
+
+function CQ:ScrollAHRecipes(step)
+	local maxOff = self.ahRecipeOverflow or 0
+	self.ahRecipeScroll = max(0, min(maxOff, (self.ahRecipeScroll or 0) + (step or 0)))
+	if self.ahFrame then self:LayoutAHSections() end
+end
+
+-- The Auction House can extend below the bottom of the screen. The Shopping List is
+-- anchored to the AH bottom, so its footer ("Still to buy", profit, buttons) goes off-screen
+-- and gets clipped. Lift the panel bottom to just above the screen edge when that happens.
+function CQ:KeepAHFooterOnScreen()
+	local f = self.ahFrame
+	local house = rawget(_G, "AuctionHouseFrame") or rawget(_G, "AuctionFrame")
+	if not f or not house or not house.GetBottom or not f.SetPoint then return end
+	local ok, hb = pcall(house.GetBottom, house)
+	if not ok or type(hb) ~= "number" then return end
+	local pad = 8
+	local lift = 0
+	if hb < 0 then lift = pad - hb end
+	if self.ahFooterLift == lift and f._footerLifted == (lift > 0) then return end
+	self.ahFooterLift = lift
+	f:ClearAllPoints()
+	f:SetPoint("TOPLEFT", house, "TOPRIGHT", 6, 0)
+	f:SetPoint("BOTTOMLEFT", house, "BOTTOMRIGHT", 6, lift)
+	f._footerLifted = lift > 0
 end
 
 function CQ:RefreshAHPanel()
@@ -1360,6 +2129,7 @@ function CQ:RefreshAHPanel()
 	end
 	if self.ahCollapsedTab then self.ahCollapsedTab:Hide() end
 	f:Show()
+	self:KeepAHFooterOnScreen()
 	self:LayoutAHSections(sum)
 
 	-- recipe / direct rows are placed by LayoutAHSections
@@ -1371,7 +2141,7 @@ function CQ:RefreshAHPanel()
 	self.ahReagents = sum.reagents
 	self:LayoutAHReagents()
 
-	f.stillToBuyFs:SetText(WHITE .. "Still to buy  |r" .. Money(sum.stillToBuyCopper))
+	f.stillToBuyFs:SetText(WHITE .. "Still to buy  |r" .. FooterMoney(sum.stillToBuyCopper))
 	f.totalProfitFs:SetText(WHITE .. "Total profit  |r" .. SignedProfit(sum.totalProfitCopper))
 	f.btnSearchAll:SetAccent(todoCount > 0, false)
 end
@@ -1440,6 +2210,31 @@ local function ProfScroll(delta)
 	CQ:RefreshProfPanel()
 end
 
+-- Keep clickable controls above the BetterBags chrome (its NineSlice sits at window level + 1,
+-- TitleContainer at + 3) and make sure they receive left clicks.
+local function LiftControl(btn, owner, extra)
+	if not btn then return end
+	if btn.SetFrameLevel then
+		local base = (owner and owner.GetFrameLevel and owner:GetFrameLevel()) or 1
+		btn:SetFrameLevel(base + (extra or 10))
+	end
+	if btn.EnableMouse then btn:EnableMouse(true) end
+	if btn.RegisterForClicks and btn.GetObjectType and btn:GetObjectType() == "Button" then
+		btn:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+	end
+end
+
+local function DisableChromeMouse(f)
+	local c = f and rawget(f, "bbChrome")
+	if type(c) ~= "table" then return end
+	if c.EnableMouse then pcall(c.EnableMouse, c, false) end
+	for _, key in ipairs({ "NineSlice", "TitleContainer", "FrameGlow" }) do
+		local ch = c[key]
+		if type(ch) == "table" and ch.EnableMouse then pcall(ch.EnableMouse, ch, false) end
+	end
+end
+CQ.LiftControl = LiftControl
+
 function CQ:CreateProfPanel()
 	local host = rawget(_G, "ProfessionsFrame") or rawget(_G, "TradeSkillFrame")
 	if self.profFrame or not host or type(CreateFrame) ~= "function" then return self.profFrame end
@@ -1491,6 +2286,11 @@ function CQ:CreateProfPanel()
 	f.list = list
 	if f.EnableMouseWheel then f:EnableMouseWheel(true) end
 	f:SetScript("OnMouseWheel", function(_, delta) ProfScroll(delta) end)
+	f.scrollBar = CreateSlimScrollBar(f)
+	f.scrollBar:SetPoint("TOPRIGHT", list, "TOPRIGHT", 8, 0)
+	f.scrollBar:SetPoint("BOTTOMRIGHT", list, "BOTTOMRIGHT", 8, 0)
+	if f.scrollBar.EnableMouse then f.scrollBar:EnableMouse(false) end
+	DisableChromeMouse(f)
 
 	-- Rows: same rich layout as the main side Queue panel
 	--   line 1: icon + recipe name ... craftable / queued   - [qty] + x
@@ -1534,29 +2334,33 @@ function CQ:CreateProfPanel()
 		local xf = btnX:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
 		xf:SetPoint("CENTER"); xf:SetText(CORAL .. "x|r")
 		btnX:SetScript("OnClick", function()
-			if row.recipe then CQ:Remove(row.recipe.id) end
+			if row.recipe then CQ:Remove(row.recipe) end
 		end)
 		row.btnX = btnX
+		LiftControl(btnX, row, 6)
 
 		local plus = CreateFrame("Button", nil, row)
 		plus:SetSize(16, 18)
 		plus:SetPoint("RIGHT", btnX, "LEFT", -2, 0)
 		local pf = plus:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
 		pf:SetPoint("CENTER"); pf:SetText(GOLD .. "+|r")
-		plus:SetScript("OnClick", function() if row.recipe then CQ:SetQty(row.recipe.id, (row.recipe.count or 1) + 1) end end)
+		plus:SetScript("OnClick", function() if row.recipe then CQ:SetQty(row.recipe, (row.recipe.count or 1) + 1) end end)
 		row.plus = plus
+		LiftControl(plus, row, 6)
 
 		local box = MakeQtyBox(row, 28, 18)
 		box:SetPoint("RIGHT", plus, "LEFT", -2, 0)
 		row.qtyBox = box
+		LiftControl(box, row, 6)
 
 		local minus = CreateFrame("Button", nil, row)
 		minus:SetSize(16, 18)
 		minus:SetPoint("RIGHT", box, "LEFT", -2, 0)
 		local mf = minus:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
 		mf:SetPoint("CENTER"); mf:SetText(MUTED .. "-|r")
-		minus:SetScript("OnClick", function() if row.recipe then CQ:SetQty(row.recipe.id, (row.recipe.count or 1) - 1) end end)
+		minus:SetScript("OnClick", function() if row.recipe then CQ:SetQty(row.recipe, (row.recipe.count or 1) - 1) end end)
 		row.minus = minus
+		LiftControl(minus, row, 6)
 
 		local cntFs = row:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
 		cntFs:SetPoint("RIGHT", minus, "LEFT", -5, 0)
@@ -1596,7 +2400,7 @@ function CQ:CreateProfPanel()
 				CQ.collapsedProfs[self.profKey] = not CQ.collapsedProfs[self.profKey]
 				CQ:RefreshProfPanel()
 			elseif self.recipe and button == "RightButton" then
-				CQ:Remove(self.recipe.id)
+				CQ:Remove(self.recipe)
 			end
 		end)
 		if row.EnableMouseWheel then row:EnableMouseWheel(true) end
@@ -1629,16 +2433,19 @@ function CQ:CreateProfPanel()
 	btnNext:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 11, 42)
 	btnNext._umEmerald = true
 	f.btnCraftNext = btnNext
+	LiftControl(btnNext, f, 10)
 
 	local btnAll = T and T.CreateFrame and T.CreateFrame("Button", nil, f) or CreateFrame("Button", nil, f)
 	StyleGoldButton(btnAll, "Craft All", 84, 22, function() CQ:CraftAll() end)
 	btnAll:SetPoint("LEFT", btnNext, "RIGHT", 6, 0)
 	f.btnCraftAll = btnAll
+	LiftControl(btnAll, f, 10)
 
 	local btnClear = T and T.CreateFrame and T.CreateFrame("Button", nil, f) or CreateFrame("Button", nil, f)
 	StyleGoldButton(btnClear, "Clear All", 78, 22, function() CQ:Clear() end)
 	btnClear:SetPoint("LEFT", btnAll, "RIGHT", 6, 0)
 	f.btnClearAll = btnClear
+	LiftControl(btnClear, f, 10)
 
 	-- Quick-add bar at the very bottom: [-] [1] [+] [Max] [Queue]
 	local qdiv = f:CreateTexture(nil, "BORDER")
@@ -1654,10 +2461,18 @@ function CQ:CreateProfPanel()
 	end)
 	btnDec:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 11, 10)
 	f.btnQuickMinus = btnDec
+	LiftControl(btnDec, f, 10)
 
-	local qtyBox = T and T.CreateFrame and T.CreateFrame("Frame", nil, f) or CreateFrame("Frame", nil, f)
+	-- Quick quantity is a real EditBox so a number can be typed (Enter / clicking away commits it).
+	local qtyBox = CreateFrame("EditBox", nil, f, T and T.BackdropTemplate and T.BackdropTemplate() or nil)
 	qtyBox:SetSize(38, 22)
 	qtyBox:SetPoint("LEFT", btnDec, "RIGHT", 4, 0)
+	if qtyBox.SetAutoFocus then qtyBox:SetAutoFocus(false) end
+	if qtyBox.SetNumeric then qtyBox:SetNumeric(true) end
+	if qtyBox.SetMaxLetters then qtyBox:SetMaxLetters(3) end
+	if qtyBox.SetJustifyH then qtyBox:SetJustifyH("CENTER") end
+	if qtyBox.SetFontObject and GameFontHighlightSmall then qtyBox:SetFontObject(GameFontHighlightSmall) end
+	if qtyBox.SetTextInsets then qtyBox:SetTextInsets(2, 2, 0, 0) end
 	if qtyBox.SetBackdrop then
 		qtyBox:SetBackdrop({
 			bgFile = "Interface\\Buttons\\WHITE8X8",
@@ -1668,10 +2483,19 @@ function CQ:CreateProfPanel()
 		qtyBox:SetBackdropColor(0.06, 0.05, 0.04, 0.95)
 		qtyBox:SetBackdropBorderColor(0.65, 0.54, 0.36, 0.7)
 	end
-	local qtyFs = qtyBox:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-	qtyFs:SetPoint("CENTER")
-	qtyFs:SetText("1")
-	f.quickQtyFs = qtyFs
+	qtyBox:SetText("1")
+	local function CommitQuickQty(self)
+		local n = tonumber(self:GetText())
+		if n then CQ.quickQty = max(1, min(999, floor(n))) end
+		self:SetText(tostring(CQ.quickQty or 1))
+	end
+	qtyBox:SetScript("OnEnterPressed", function(self) CommitQuickQty(self); if self.ClearFocus then self:ClearFocus() end end)
+	qtyBox:SetScript("OnEditFocusLost", CommitQuickQty)
+	qtyBox:SetScript("OnEscapePressed", function(self) self:SetText(tostring(CQ.quickQty or 1)); if self.ClearFocus then self:ClearFocus() end end)
+	qtyBox:SetScript("OnEditFocusGained", function(self) if self.HighlightText then self:HighlightText() end end)
+	f.quickQtyBox = qtyBox
+	f.quickQtyFs = qtyBox -- refresh writes the quantity through SetText
+	LiftControl(qtyBox, f, 10)
 
 	local btnInc = T and T.CreateFrame and T.CreateFrame("Button", nil, f) or CreateFrame("Button", nil, f)
 	StyleGoldButton(btnInc, "+", 26, 22, function()
@@ -1680,19 +2504,31 @@ function CQ:CreateProfPanel()
 	end)
 	btnInc:SetPoint("LEFT", qtyBox, "RIGHT", 4, 0)
 	f.btnQuickPlus = btnInc
+	LiftControl(btnInc, f, 10)
 
 	local btnMax = T and T.CreateFrame and T.CreateFrame("Button", nil, f) or CreateFrame("Button", nil, f)
 	StyleGoldButton(btnMax, "Max", 44, 22, function()
 		local sel = CQ:GetSelectedTradeSkillRecipe()
-		local n = (sel and sel.numAvailable and sel.numAvailable > 0) and sel.numAvailable or 1
+		if not sel then
+			if NS.Print then NS.Print("Select a recipe in the profession window first.") end
+			return
+		end
+		local n = (sel.numAvailable and sel.numAvailable > 0) and sel.numAvailable or 1
 		CQ.quickQty = n
+		if f.quickQtyBox and f.quickQtyBox.ClearFocus then f.quickQtyBox:ClearFocus() end
 		CQ:RefreshProfPanel()
 	end)
 	btnMax:SetPoint("LEFT", btnInc, "RIGHT", 4, 0)
 	f.btnQuickMax = btnMax
+	LiftControl(btnMax, f, 10)
 
 	local btnQueue = T and T.CreateFrame and T.CreateFrame("Button", nil, f) or CreateFrame("Button", nil, f)
 	StyleGoldButton(btnQueue, "Queue", 110, 22, function()
+		if f.quickQtyBox and f.quickQtyBox.GetText then
+			local n = tonumber(f.quickQtyBox:GetText())
+			if n then CQ.quickQty = max(1, min(999, floor(n))) end
+			if f.quickQtyBox.ClearFocus then f.quickQtyBox:ClearFocus() end
+		end
 		local sel = CQ:GetSelectedTradeSkillRecipe()
 		if sel then
 			CQ:Add(sel, CQ.quickQty or 1)
@@ -1702,6 +2538,7 @@ function CQ:CreateProfPanel()
 	end)
 	btnQueue:SetPoint("LEFT", btnMax, "RIGHT", 6, 0)
 	f.btnQuickAdd = btnQueue
+	LiftControl(btnQueue, f, 10)
 
 	self.profFrame = f
 	return f
@@ -1722,7 +2559,10 @@ function CQ:RefreshProfPanel()
 	local sum = self:GetReagentSummary()
 	local totalCount = self:TotalQueuedCount()
 	f:SetPanelTitle(string.format("Queue (%d)", totalCount))
-	if f.quickQtyFs then f.quickQtyFs:SetText(tostring(self.quickQty or 1)) end
+	if f.quickQtyFs and not (f.quickQtyBox and f.quickQtyBox.HasFocus and f.quickQtyBox:HasFocus()) then
+		f.quickQtyFs:SetText(tostring(self.quickQty or 1))
+	end
+	DisableChromeMouse(f)
 
 	local flat = {}
 	for _, r in ipairs(sum.recipes) do
@@ -1786,6 +2626,10 @@ function CQ:RefreshProfPanel()
 	f.btnCraftNext:SetAccent(ready, true)
 	f.btnCraftAll:SetAccent(ready, false)
 	f.btnClearAll:SetAccent(#sum.recipes > 0, false)
+
+	if f.scrollBar then
+		UpdateSlimScrollBar(f.scrollBar, #flat, visRows, off, visRows * PROF_ROW_H)
+	end
 end
 
 -- ---------------------------------------------------------------------------
@@ -1802,6 +2646,58 @@ function CQ:RefreshAll()
 	if self.RefreshMainQueue then self:RefreshMainQueue() end
 end
 
+-- True when the AH Shopping List (panel or its collapsed side tab) is actually on screen.
+local function AHListVisible()
+	local house = rawget(_G, "AuctionHouseFrame") or rawget(_G, "AuctionFrame")
+	if house and house.IsShown and not house:IsShown() then return false end
+	if CQ.ahFrame and CQ.ahFrame.IsShown and CQ.ahFrame:IsShown() then return true end
+	if CQ.ahCollapsedTab and CQ.ahCollapsedTab.IsShown and CQ.ahCollapsedTab:IsShown() then return true end
+	return false
+end
+
+-- Cheap "Shop (N)" toggle label update (no reagent summary).
+local function UpdateAHToggleCount()
+	local btn = CQ.ahToggleBtn
+	if not btn or not btn.SetText then return end
+	local n = #EnsureQueueDB() + (CQ.DirectShoppingCount and CQ.DirectShoppingCount() or 0)
+	btn:SetText(n > 0 and ("Shop (" .. n .. ")") or "Shop")
+end
+
+-- Redraw only the queue panels that are visible. Hidden panels (e.g. the AH Shopping List while
+-- crafting at a profession trainer) are never rebuilt here; they refresh when they are shown.
+function CQ:RefreshVisiblePanels()
+	local house = rawget(_G, "AuctionHouseFrame") or rawget(_G, "AuctionFrame")
+	if house and house.IsShown and house:IsShown() then UpdateAHToggleCount() end
+	if AHListVisible() then CQ:RefreshAHPanel() end
+	if CQ.profFrame and CQ.profFrame.IsShown and CQ.profFrame:IsShown() then CQ:RefreshProfPanel() end
+	if CQ.mainFrame and CQ.mainFrame.IsShown and CQ.mainFrame:IsShown() and CQ.RefreshMainQueue then CQ:RefreshMainQueue() end
+	if NS.CraftsTab and NS.CraftsTab.UpdateQueueBadge then
+		local main = NS.UI and NS.UI.frame
+		if main and main.IsShown and main:IsShown() then pcall(NS.CraftsTab.UpdateQueueBadge, NS.CraftsTab) end
+	end
+end
+
+CQ.REFRESH_COALESCE_SEC = 0.25
+
+-- Coalesces every craft-time event burst (UNIT_SPELLCAST_SUCCEEDED + BAG_UPDATE xN +
+-- BAG_UPDATE_DELAYED + TRADE_SKILL_LIST_UPDATE) into ONE redraw of the visible queue panels.
+function CQ:ScheduleQueueRefresh()
+	if C_Timer and type(C_Timer.After) == "function" then
+		if CQ.queueRefreshPending then return end
+		CQ.queueRefreshPending = true
+		C_Timer.After(CQ.REFRESH_COALESCE_SEC, function()
+			CQ.queueRefreshPending = false
+			CQ:RefreshVisiblePanels()
+		end)
+	else
+		CQ:RefreshVisiblePanels()
+	end
+end
+
+function CQ:ScheduleBagRefresh()
+	CQ:ScheduleQueueRefresh()
+end
+
 if type(CreateFrame) == "function" then
 	local ev = CreateFrame("Frame")
 	for _, e in ipairs({
@@ -1810,6 +2706,7 @@ if type(CreateFrame) == "function" then
 		"AUCTION_HOUSE_PURCHASE_COMPLETED",
 		"COMMODITY_SEARCH_RESULTS_UPDATED",
 		"COMMODITY_SEARCH_RESULTS_RECEIVED",
+		"COMMODITY_PRICE_UPDATED",
 		"ITEM_SEARCH_RESULTS_UPDATED",
 		"AUCTION_ITEM_LIST_UPDATE",
 		"TRADE_SKILL_SHOW",
@@ -1817,12 +2714,18 @@ if type(CreateFrame) == "function" then
 		"TRADE_SKILL_ITEM_CRAFTED_RESULT",
 		"UNIT_SPELLCAST_SUCCEEDED",
 		"BAG_UPDATE",
+		"BAG_UPDATE_DELAYED",
+		"TRADE_SKILL_LIST_UPDATE",
+		"TRADE_SKILL_DATA_SOURCE_CHANGED",
+		"COMMODITY_PURCHASE_SUCCEEDED",
+		"COMMODITY_PURCHASE_FAILED",
 		"ADDON_LOADED",
 	}) do
 		pcall(ev.RegisterEvent, ev, e)
 	end
 	ev:SetScript("OnEvent", function(_, event, arg1, arg2, arg3)
 		if event == "AUCTION_HOUSE_SHOW" then
+			CQ:InstallPurchaseHooks()
 			CQ.ahHidden = false
 			CQ:CreateAHToggle()
 			CQ:CreateAHPanel()
@@ -1833,40 +2736,62 @@ if type(CreateFrame) == "function" then
 		elseif event == "AUCTION_HOUSE_CLOSED" then
 			if CQ.ahFrame then CQ.ahFrame:Hide() end
 		elseif event == "COMMODITY_SEARCH_RESULTS_UPDATED" or event == "ITEM_SEARCH_RESULTS_UPDATED"
-			or event == "COMMODITY_SEARCH_RESULTS_RECEIVED" then
+			or event == "COMMODITY_SEARCH_RESULTS_RECEIVED" or event == "COMMODITY_PRICE_UPDATED" then
 			CQ:TryApplyPrefill(arg1)
+			-- Quantity was auto-filled before results loaded: reprice the CURRENT box value.
+			if CQ.priceRefreshPending then
+				local lp = CQ.lastPrefill
+				if lp and Clock() - (lp.at or 0) < 10 then
+					if CQ:RefreshCommodityBuyPrice() then CQ.priceRefreshPending = nil end
+				else
+					CQ.priceRefreshPending = nil
+				end
+			end
+			if CQ.UpdateBuyWarning then CQ:UpdateBuyWarning() end
 		elseif event == "AUCTION_ITEM_LIST_UPDATE" then
 			local pb = CQ.pendingBuy
 			if pb and pb.qty > 0 and not (C_AuctionHouse and C_AuctionHouse.SearchForItemKeys) then
 				CQ:SelectCheapestClassicAuction(pb.itemID, pb.qty)
 			end
-		elseif event == "AUCTION_HOUSE_PURCHASE_COMPLETED" or event == "BAG_UPDATE" then
-			local function doRefresh()
-				CQ.bagRefreshPending = false
-				if CQ.ahFrame and CQ.ahFrame.IsShown and CQ.ahFrame:IsShown() then CQ:RefreshAHPanel() end
-				if CQ.profFrame and CQ.profFrame.IsShown and CQ.profFrame:IsShown() then CQ:RefreshProfPanel() end
+		elseif event == "COMMODITY_PURCHASE_SUCCEEDED" then
+			CQ:CommitPendingPurchase()
+		elseif event == "COMMODITY_PURCHASE_FAILED" then
+			CQ.pendingPurchase = nil
+		elseif event == "AUCTION_HOUSE_PURCHASE_COMPLETED" then
+			local pb = CQ.pendingBid
+			if pb and (arg1 == nil or pb.auctionID == arg1) then
+				CQ.pendingBid = nil
+				CQ:CommitPendingPurchase(pb)
 			end
-			if C_Timer and type(C_Timer.After) == "function" then
-				if not CQ.bagRefreshPending then
-					CQ.bagRefreshPending = true
-					C_Timer.After(0, doRefresh)
-				end
-			else
-				doRefresh()
-			end
+			CQ:ScheduleBagRefresh()
+		elseif event == "BAG_UPDATE" or event == "BAG_UPDATE_DELAYED" then
+			CQ:ScheduleBagRefresh()
 		elseif event == "TRADE_SKILL_SHOW" then
+			CQ:InvalidateLiveRecipes()
 			CQ.profHidden = false
 			CQ:CreateProfPanel()
 			CQ:RefreshProfPanel()
+		elseif event == "TRADE_SKILL_DATA_SOURCE_CHANGED" then
+			CQ:InvalidateLiveRecipes()
+			CQ:ScheduleQueueRefresh()
+		elseif event == "TRADE_SKILL_LIST_UPDATE" then
+			-- Fires after every craft. Only drop the live recipe cache when the recipe set changed.
+			CQ:CheckLiveRecipeCount()
+			CQ:ScheduleQueueRefresh()
 		elseif event == "TRADE_SKILL_CLOSE" then
 			if CQ.profFrame then CQ.profFrame:Hide() end
 		elseif event == "TRADE_SKILL_ITEM_CRAFTED_RESULT" then
 			local itemID = type(arg1) == "table" and tonumber(arg1.itemID) or tonumber(arg1)
 			CQ:OnCraftCompleted(itemID, nil)
 		elseif event == "UNIT_SPELLCAST_SUCCEEDED" and arg1 == "player" then
-			local spellID = tonumber(arg3) or tonumber(arg2)
-			if spellID and CQ.pendingCraft then
-				CQ:OnCraftCompleted(nil, spellID)
+			-- Modern clients: unit, castGUID, spellID. Classic-style clients: unit, spellName, rank, castGUID, spellID.
+			local spellID = tonumber(arg3)
+			local spellName
+			if not spellID then
+				if type(arg2) == "string" then spellName = arg2 else spellID = tonumber(arg2) end
+			end
+			if CQ.pendingCraft or spellID or spellName then
+				CQ:OnCraftCompleted(nil, spellID, spellName)
 			end
 		elseif event == "ADDON_LOADED" then
 			if arg1 == "Blizzard_AuctionHouseUI" or arg1 == "Blizzard_AuctionUI" then
@@ -1878,16 +2803,139 @@ if type(CreateFrame) == "function" then
 		end
 	end)
 	CQ.watcher = ev
+	CQ:InstallPurchaseHooks()
 end
 
 -- ---------------------------------------------------------------------------
 -- Shared queued-recipe hover tooltip (spend / reagents / profit breakdown)
 -- ---------------------------------------------------------------------------
+-- Where the owned copies of a reagent are: current character bags / bank / mail / AH, and alts.
+-- Session AH purchases (delivered by mail, not yet in TSM's mail count) are credited to your mail.
+-- Returns a short muted-ready string, or nil when nothing is owned.
+local LOC_MUTED = "|cff8f8472"
+local function LocBits(c)
+	local bits = {}
+	if (c.bags or 0) > 0 then bits[#bits + 1] = c.bags .. " bags" end
+	if (c.bank or 0) > 0 then bits[#bits + 1] = c.bank .. " bank" end
+	if (c.mail or 0) > 0 then bits[#bits + 1] = c.mail .. " mail" end
+	if (c.ah or 0) > 0 then bits[#bits + 1] = c.ah .. " AH" end
+	return bits
+end
+
+function CQ:GetMatLocations(itemID)
+	itemID = tonumber(itemID)
+	if not itemID then return nil end
+	local TT = NS.ItemTooltip
+	local info
+	if TT and TT.GetOnHandLocations then
+		local ok, v = pcall(TT.GetOnHandLocations, TT, itemID)
+		if ok and type(v) == "table" then info = v end
+	end
+	if not info then
+		local bags = BagCount(itemID)
+		info = { total = bags, chars = { { name = PlayerCharName(), isMe = true, bags = bags, bank = 0, mail = 0, ah = 0 } } }
+	end
+	local chars = {}
+	for _, c in ipairs(info.chars or {}) do
+		chars[#chars + 1] = { name = c.name, isMe = c.isMe, bags = c.bags or 0, bank = c.bank or 0, mail = c.mail or 0, ah = c.ah or 0 }
+	end
+	local bought = (self.sessionBought and self.sessionBought[itemID]) and self:ReconcileSessionBought(itemID) or 0
+	if bought and bought > 0 then
+		local mine
+		for _, c in ipairs(chars) do if c.isMe then mine = c end end
+		if not mine then
+			mine = { name = PlayerCharName(), isMe = true, bags = 0, bank = 0, mail = 0, ah = 0 }
+			table.insert(chars, 1, mine)
+		end
+		mine.mail = mine.mail + bought
+	end
+	return chars
+end
+
+function CQ:FormatMatLocations(itemID, have)
+	if not have or have <= 0 then return nil end
+	local chars = self:GetMatLocations(itemID)
+	if not chars then return nil end
+	local shown = {}
+	for _, c in ipairs(chars) do
+		if (c.bags + c.bank + c.mail + c.ah) > 0 then shown[#shown + 1] = c end
+	end
+	if #shown == 0 then return nil end
+	-- Everything is in your own bags: keep it to one short phrase.
+	if #shown == 1 and shown[1].isMe and shown[1].bags > 0
+		and shown[1].bank == 0 and shown[1].mail == 0 and shown[1].ah == 0 then
+		return "in bags"
+	end
+	local onlyMe = (#shown == 1 and shown[1].isMe)
+	local parts = {}
+	for _, c in ipairs(shown) do
+		local bits = LocBits(c)
+		if onlyMe then
+			parts[#parts + 1] = table.concat(bits, ", ")
+		else
+			local who = tostring(c.name or (c.isMe and "You" or "Alt"))
+			parts[#parts + 1] = who .. ": " .. table.concat(bits, ", ")
+		end
+	end
+	return table.concat(parts, "  |  ")
+end
+
+-- Current character's bags only (what you can craft with right now).
+local function MyBagCount(itemID)
+	itemID = tonumber(itemID)
+	if not itemID then return 0 end
+	local fn = (C_Item and C_Item.GetItemCount) or GetItemCount
+	if type(fn) == "function" then
+		local ok, n = pcall(fn, itemID, false)
+		if ok and type(n) == "number" then return n end
+	end
+	return 0
+end
+
+-- Status text for the queued recipe hover tooltip.
+function CQ:QueueStatusText(rec)
+	local craftable = rec.craftable or 0
+	local count = rec.count or 1
+	if craftable >= count or not rec.mats or #rec.mats == 0 then return "Craftable now" end
+	local allOwned, missingInBags, elsewhere = true, false, {}
+	for _, m in ipairs(rec.mats) do
+		local needed = m.needed or 0
+		if (m.have or 0) < needed then allOwned = false end
+		if MyBagCount(m.itemID) < needed then
+			missingInBags = true
+			for _, c in ipairs(self:GetMatLocations(m.itemID) or {}) do
+				if c.isMe then
+					if c.bank > 0 then elsewhere.bank = true end
+					if c.mail > 0 then elsewhere.mail = true end
+					if c.ah > 0 then elsewhere.ah = true end
+				else
+					if (c.bags + c.bank + c.mail + c.ah) > 0 then elsewhere.alts = true end
+				end
+			end
+		end
+	end
+	if allOwned and missingInBags then
+		local where = {}
+		if elsewhere.bank then where[#where + 1] = "bank" end
+		if elsewhere.mail then where[#where + 1] = "mail" end
+		if elsewhere.alts then where[#where + 1] = "alts" end
+		if elsewhere.ah then where[#where + 1] = "AH" end
+		if #where == 0 then return "Have all mats (not all in bags)" end
+		return "Have all mats (grab from " .. table.concat(where, "/") .. ")"
+	end
+	if craftable <= 0 then return "Not craftable yet" end
+	return "Craftable now"
+end
+
 function CQ:ShowRecipeTooltip(owner, rec)
 	if not (owner and rec and GameTooltip) then return end
 	GameTooltip:SetOwner(owner, "ANCHOR_LEFT")
 	GameTooltip:SetText(tostring(rec.count or 1) .. "x " .. tostring(rec.name or ""), 0.95, 0.79, 0.37)
-	GameTooltip:AddDoubleLine("Craftable now", tostring(rec.craftable or 0) .. " / " .. tostring(rec.count or 1), 0.8, 0.75, 0.65, 1, 1, 1)
+	local status = self:QueueStatusText(rec)
+	local sr, sg, sb = 0.8, 0.75, 0.65
+	if status ~= "Craftable now" and status ~= "Not craftable yet" then sr, sg, sb = 0.95, 0.79, 0.37 end
+	if status == "Not craftable yet" then sr, sg, sb = 0.94, 0.48, 0.38 end
+	GameTooltip:AddDoubleLine(status, tostring(rec.craftable or 0) .. " / " .. tostring(rec.count or 1), sr, sg, sb, 1, 1, 1)
 	if rec.mats and #rec.mats > 0 then
 		GameTooltip:AddLine(" ")
 		for _, m in ipairs(rec.mats) do
@@ -1895,6 +2943,10 @@ function CQ:ShowRecipeTooltip(owner, rec)
 			local right = Money(m.unitCost or 0) .. " ea = " .. Money(m.totalCost or 0)
 			if m.isVendor then right = right .. " |cff8fd494(vendor)|r" end
 			GameTooltip:AddDoubleLine(left, right, 0.92, 0.89, 0.82, 1, 1, 1)
+			local loc = self:FormatMatLocations(m.itemID, m.have or 0)
+			if loc then
+				GameTooltip:AddLine("    " .. LOC_MUTED .. loc .. "|r", 0.56, 0.52, 0.45, true)
+			end
 		end
 	end
 	GameTooltip:AddLine(" ")
@@ -1913,7 +2965,7 @@ function CommitQtyBox(box, entry)
 	local n = tonumber(box:GetText())
 	if not n then box:SetText(tostring(entry.count or 1)); return end
 	n = floor(n)
-	if n ~= (entry.count or 1) then CQ:SetQty(entry.id, n) else box:SetText(tostring(entry.count or 1)) end
+	if n ~= (entry.count or 1) then CQ:SetQty(entry, n) else box:SetText(tostring(entry.count or 1)) end
 end
 
 function MakeQtyBox(parent, w, h)
@@ -2111,14 +3163,14 @@ function CQ:AcquireMainRow(i)
 	btnX:SetPoint("TOPRIGHT", row, "TOPRIGHT", -2, -4)
 	local xf = btnX:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
 	xf:SetPoint("CENTER"); xf:SetText(CORAL .. "x|r")
-	btnX:SetScript("OnClick", function() if row.recipe then CQ:Remove(row.recipe.id) end end)
+	btnX:SetScript("OnClick", function() if row.recipe then CQ:Remove(row.recipe) end end)
 	row.btnX = btnX
 	local plus = CreateFrame("Button", nil, row)
 	plus:SetSize(16, 18)
 	plus:SetPoint("RIGHT", btnX, "LEFT", -2, 0)
 	local pf = plus:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
 	pf:SetPoint("CENTER"); pf:SetText(GOLD .. "+|r")
-	plus:SetScript("OnClick", function() if row.recipe then CQ:SetQty(row.recipe.id, (row.recipe.count or 1) + 1) end end)
+	plus:SetScript("OnClick", function() if row.recipe then CQ:SetQty(row.recipe, (row.recipe.count or 1) + 1) end end)
 	local box = MakeQtyBox(row, 28, 18)
 	box:SetPoint("RIGHT", plus, "LEFT", -2, 0)
 	row.qtyBox = box
@@ -2128,7 +3180,7 @@ function CQ:AcquireMainRow(i)
 	minus:SetPoint("RIGHT", box, "LEFT", -2, 0)
 	local mf = minus:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
 	mf:SetPoint("CENTER"); mf:SetText(MUTED .. "-|r")
-	minus:SetScript("OnClick", function() if row.recipe then CQ:SetQty(row.recipe.id, (row.recipe.count or 1) - 1) end end)
+	minus:SetScript("OnClick", function() if row.recipe then CQ:SetQty(row.recipe, (row.recipe.count or 1) - 1) end end)
 	row.minus = minus
 
 	row:SetScript("OnEnter", function(self)
@@ -2140,7 +3192,7 @@ function CQ:AcquireMainRow(i)
 			CQ.collapsedProfs[self.profKey] = not CQ.collapsedProfs[self.profKey]
 			CQ:RefreshMainQueue()
 		elseif self.recipe and button == "RightButton" then
-			CQ:Remove(self.recipe.id)
+			CQ:Remove(self.recipe)
 		end
 	end)
 	if row.EnableMouseWheel then row:EnableMouseWheel(true) end
@@ -2256,13 +3308,13 @@ function CQ:CanCraftSelected(recipe)
 		return false, "Open " .. prof .. " to craft this recipe."
 	end
 	local open = self:GetSelectedTradeSkillRecipe()
-	local rid = recipe.recipeId
+	local rid = recipe.spell or recipe.recipeId
 	if open and open.prof and recipe.prof and open.prof ~= recipe.prof and open.prof ~= "Craft" then
 		-- a different profession window is open
 		local sameRecipe = (rid and open.recipeId == rid) or (open.id and recipe.id and open.id == recipe.id)
 		if not sameRecipe then return false, "Open " .. prof .. " to craft this recipe." end
 	end
-	local n = self:GetCraftableCount({ id = recipe.id, recipeId = rid, name = recipe.name })
+	local n = self:GetCraftableCount({ id = recipe.id, recipeId = recipe.recipeId, spell = recipe.spell, name = recipe.name, prof = recipe.prof })
 	if (n or 0) <= 0 then return false, "Not enough materials (0 craftable right now)." end
 	return true, n
 end
@@ -2274,25 +3326,78 @@ function CQ:CraftSelected(recipe, qty)
 		return false
 	end
 	qty = math.max(1, math.min(floor(tonumber(qty) or 1), why or 1))
-	return self:CraftRecipeEntry({ id = recipe.id, recipeId = recipe.recipeId, spell = recipe.spell, name = recipe.name }, qty)
+	return self:CraftRecipeEntry({ id = recipe.id, recipeId = recipe.recipeId, spell = recipe.spell, name = recipe.name, prof = recipe.prof }, qty)
 end
 
 -- ---------------------------------------------------------------------------
 -- Vendor Buy prompt (MERCHANT_SHOW): offers to buy queued reagents this vendor sells. Never buys without a click.
 -- ---------------------------------------------------------------------------
+-- WoW Forever 1.60.1 (modern client): the global GetMerchantItemInfo is gone; merchant item data comes
+-- from C_MerchantFrame.GetItemInfo(index), which returns a table
+-- { name, texture, price, stackCount, numAvailable, isPurchasable, isUsable, hasExtendedCost, ... }.
+-- Legacy clients return those fields as separate values from GetMerchantItemInfo, where the 8th value
+-- (not the 7th, which is isUsable) is the extended-cost flag.
 local function MerchantFns()
+	local cm = rawget(_G, "C_MerchantFrame")
+	if type(cm) ~= "table" then cm = nil end
 	return {
 		num = rawget(_G, "GetMerchantNumItems"),
 		info = rawget(_G, "GetMerchantItemInfo"),
+		cinfo = cm and cm.GetItemInfo or nil,
 		link = rawget(_G, "GetMerchantItemLink"),
 		maxStack = rawget(_G, "GetMerchantItemMaxStack"),
 		buy = rawget(_G, "BuyMerchantItem"),
+		id = rawget(_G, "GetMerchantItemID"),
+		costInfo = rawget(_G, "GetMerchantItemCostInfo"),
 	}
 end
 
+-- Returns name, texture, price, stackCount, numAvailable, isPurchasable, hasExtendedCost (or nil).
+local function ReadMerchantItem(fns, i)
+	if type(fns.cinfo) == "function" then
+		local ok, info = pcall(fns.cinfo, i)
+		if ok and type(info) == "table" then
+			return info.name, info.texture, info.price, info.stackCount, info.numAvailable,
+				info.isPurchasable, info.hasExtendedCost and true or false
+		end
+	end
+	if type(fns.info) == "function" then
+		local ok, a, b, c, d, e, f, g, h = pcall(fns.info, i)
+		if not ok then return nil end
+		if type(a) == "table" then
+			return a.name, a.texture, a.price, a.stackCount, a.numAvailable,
+				a.isPurchasable, a.hasExtendedCost and true or false
+		end
+		return a, b, c, d, e, f, (h and h ~= 0) and true or false
+	end
+	return nil
+end
+
+local function MerchantItemID(fns, i)
+	local id
+	if type(fns.id) == "function" then
+		local okI, mid = pcall(fns.id, i)
+		if okI then id = tonumber(mid) end
+	end
+	if not id and type(fns.link) == "function" then
+		local okL, link = pcall(fns.link, i)
+		if okL and type(link) == "string" then
+			id = tonumber(link:match("item:(%d+)"))
+			if not id then
+				local ci = rawget(_G, "C_Item")
+				if type(ci) == "table" and type(ci.GetItemInfoInstant) == "function" then
+					local okS, sid = pcall(ci.GetItemInfoInstant, link)
+					if okS then id = tonumber(sid) end
+				end
+			end
+		end
+	end
+	return id
+end
+
 -- Purchases needed to get at least 'need' units from a vendor that sells in stacks of 'stackCount'.
--- Returns list of BuyMerchantItem quantities (in stacks when stackCount > 1? BuyMerchantItem quantity is
--- the number of items; Blizzard rounds to whole stacks), chunked to the max per purchase.
+-- Returns list of BuyMerchantItem quantities (BuyMerchantItem's quantity is a number of items;
+-- Blizzard rounds up to whole vendor stacks), chunked to the max per purchase.
 function CQ:PlanVendorPurchase(merchantIndex, need, stackCount)
 	need = math.max(0, floor(tonumber(need) or 0))
 	stackCount = math.max(1, floor(tonumber(stackCount) or 1))
@@ -2316,42 +3421,121 @@ function CQ:PlanVendorPurchase(merchantIndex, need, stackCount)
 	return chunks, units
 end
 
+-- Returns matches, pending. pending = true when the merchant list is not readable yet
+-- (no items yet, or item ids / info still loading), so a retry is worthwhile.
 function CQ:GetVendorMatches()
 	local fns = MerchantFns()
-	if not (type(fns.num) == "function" and type(fns.info) == "function" and type(fns.link) == "function") then return {} end
+	local hasInfo = type(fns.cinfo) == "function" or type(fns.info) == "function"
+	if not (type(fns.num) == "function" and hasInfo) then return {}, false end
+	if type(fns.link) ~= "function" and type(fns.id) ~= "function" then return {}, false end
 	local okN, n = pcall(fns.num)
-	if not okN or type(n) ~= "number" then return {} end
+	if not okN or type(n) ~= "number" then return {}, true end
+	if n <= 0 then return {}, true end
 	local need = {}
-	for _, m in ipairs(self:GetReagentSummary().reagents) do
-		if (m.toBuy or 0) > 0 then need[m.itemID] = m end
+	local anyNeed = false
+	local summary = self:GetReagentSummary()
+	for _, m in ipairs(summary.reagents or {}) do
+		local mid = tonumber(m.itemID)
+		if mid and (m.toBuy or 0) > 0 then need[mid] = m; anyNeed = true end
 	end
+	if not anyNeed then return {}, false end
 	local out = {}
+	local pending = false
 	for i = 1, n do
-		local ok, name, texture, price, stackCount, numAvailable, _, extendedCost = pcall(fns.info, i)
-		local okL, link = pcall(fns.link, i)
-		local id = okL and type(link) == "string" and tonumber(link:match("item:(%d+)")) or nil
-		if ok and id and need[id] and not (extendedCost and extendedCost ~= false and extendedCost ~= 0) and numAvailable ~= 0 then
-			stackCount = (type(stackCount) == "number" and stackCount >= 1) and stackCount or 1
+		local name, texture, price, stackCount, numAvailable, isPurchasable, extendedCost = ReadMerchantItem(fns, i)
+		local id = MerchantItemID(fns, i)
+		if not id or name == nil then pending = true end
+		if not extendedCost and type(fns.costInfo) == "function" then
+			local okC, costCount = pcall(fns.costInfo, i)
+			if okC and type(costCount) == "number" and costCount > 0 then extendedCost = true end
+		end
+		if id and need[id] and not extendedCost and numAvailable ~= 0 and isPurchasable ~= false then
+			stackCount = (type(stackCount) == "number" and stackCount >= 1) and floor(stackCount) or 1
 			local m = need[id]
 			local buy = m.toBuy
-			if type(numAvailable) == "number" and numAvailable > 0 then buy = math.min(buy, numAvailable) end
+			local limited = type(numAvailable) == "number" and numAvailable > 0
+			if limited then buy = math.min(buy, numAvailable) end
 			local _, units = self:PlanVendorPurchase(i, buy, stackCount)
-			local unitPrice = (tonumber(price) or 0) / stackCount
-			out[#out + 1] = {
-				index = i, itemID = id, name = name or m.name, icon = texture or m.icon,
-				qty = units, stackCount = stackCount, unitPrice = unitPrice,
-				cost = floor(unitPrice * units + 0.5), numAvailable = numAvailable,
-			}
+			if limited and units > numAvailable then
+				-- never round up past limited stock
+				units = floor(numAvailable / stackCount) * stackCount
+			end
+			if units > 0 then
+				local unitPrice = (tonumber(price) or 0) / stackCount
+				out[#out + 1] = {
+					index = i, itemID = id, name = name or m.name, icon = texture or m.icon,
+					qty = units, stackCount = stackCount, unitPrice = unitPrice,
+					cost = floor(unitPrice * units + 0.5), numAvailable = numAvailable,
+				}
+			end
 		end
 	end
-	return out
+	return out, pending
+end
+
+local function VendorMoneyText(copper)
+	copper = floor((tonumber(copper) or 0) + 0.5)
+	local g = floor(copper / 10000)
+	local sv = floor((copper % 10000) / 100)
+	local c = copper % 100
+	local parts = {}
+	if g > 0 then parts[#parts + 1] = g .. "g" end
+	if sv > 0 then parts[#parts + 1] = sv .. "s" end
+	if c > 0 or #parts == 0 then parts[#parts + 1] = c .. "c" end
+	return table.concat(parts, " ")
+end
+
+function CQ:VendorPromptText(matches)
+	matches = matches or self.vendorMatches or {}
+	local total = 0
+	for _, m in ipairs(matches) do total = total + (m.cost or 0) end
+	if #matches == 1 then
+		local m = matches[1]
+		return string.format("Buy %dx %s for %s?", m.qty or 0, tostring(m.name or "item"), VendorMoneyText(m.cost))
+	end
+	local lines = { "Buy needed Shopping List mats from this vendor?" }
+	for _, m in ipairs(matches) do
+		lines[#lines + 1] = string.format("• %dx %s (%s)", m.qty or 0, tostring(m.name or "item"), VendorMoneyText(m.cost))
+	end
+	lines[#lines + 1] = "Total: " .. VendorMoneyText(total)
+	return table.concat(lines, "\n"), total
 end
 
 function CQ:BuyVendorMatches()
 	local fns = MerchantFns()
 	if type(fns.buy) ~= "function" then return 0 end
+	-- Merchant already closed: never buy from a stale list.
+	if self.merchantOpen == false then self:HideVendorPrompt(); return 0 end
+	-- Re-read the merchant so indices/prices are current at click time.
+	local fresh, pending = self:GetVendorMatches()
+	local matches
+	if #fresh > 0 then
+		matches = fresh
+	elseif pending then
+		-- Merchant list not readable yet: the list shown in the prompt is still the best info.
+		matches = self.vendorMatches or {}
+	else
+		-- Nothing matches any more (bought manually, sold out, queue cleared): do not buy stale items.
+		self.vendorMatches = {}
+		self:HideVendorPrompt()
+		return 0
+	end
+	if #matches == 0 then self:HideVendorPrompt(); return 0 end
+	self.vendorMatches = matches
+	local total = 0
+	for _, m in ipairs(matches) do total = total + (m.cost or 0) end
+	if type(GetMoney) == "function" then
+		local okM, money = pcall(GetMoney)
+		if okM and type(money) == "number" and money < total then
+			if NS.Print then
+				NS.Print(string.format("Not enough gold to buy these vendor mats (need %s, have %s).", VendorMoneyText(total), VendorMoneyText(money)))
+			end
+			return 0
+		end
+	end
+	self.vendorDismissed = true
 	local bought = 0
-	for _, m in ipairs(self.vendorMatches or self:GetVendorMatches()) do
+	for _, m in ipairs(matches) do
 		local chunks = self:PlanVendorPurchase(m.index, m.qty, m.stackCount)
 		local got = 0
 		for _, n in ipairs(chunks) do
@@ -2372,18 +3556,45 @@ end
 
 function CQ:HideVendorPrompt()
 	if self.vendorFrame then self.vendorFrame:Hide() end
+	if type(StaticPopup_Hide) == "function" then pcall(StaticPopup_Hide, "UMBRALMARKET_VENDOR_BUY") end
+	self.vendorPopupShown = false
+end
+
+local function EnsureVendorPopup()
+	if type(StaticPopupDialogs) ~= "table" then return false end
+	if not StaticPopupDialogs["UMBRALMARKET_VENDOR_BUY"] then
+		StaticPopupDialogs["UMBRALMARKET_VENDOR_BUY"] = {
+			text = "%s",
+			button1 = "Buy",
+			button2 = "Cancel",
+			OnAccept = function() CQ:BuyVendorMatches() end,
+			OnCancel = function() CQ.vendorDismissed = true end,
+			timeout = 0,
+			whileDead = true,
+			hideOnEscape = true,
+			preferredIndex = 3,
+		}
+	end
+	return true
 end
 
 local VENDOR_W = 260
 function CQ:CreateVendorPrompt()
 	local merchant = rawget(_G, "MerchantFrame")
-	if self.vendorFrame or not merchant or type(CreateFrame) ~= "function" then return self.vendorFrame end
-	local f = T and T.CreateFrame and T.CreateFrame("Frame", "UmbralMarketVendorBuyFrame", merchant)
-		or CreateFrame("Frame", "UmbralMarketVendorBuyFrame", merchant)
+	local parent = rawget(_G, "UIParent") or merchant
+	if self.vendorFrame or not parent or type(CreateFrame) ~= "function" then return self.vendorFrame end
+	local f = T and T.CreateFrame and T.CreateFrame("Frame", "UmbralMarketVendorBuyFrame", parent)
+		or CreateFrame("Frame", "UmbralMarketVendorBuyFrame", parent)
 	f:SetSize(VENDOR_W, 150)
-	f:SetPoint("TOPLEFT", merchant, "TOPRIGHT", 6, 0)
+	if merchant then
+		f:SetPoint("TOPLEFT", merchant, "TOPRIGHT", 6, 0)
+	else
+		f:SetPoint("CENTER", parent, "CENTER", 0, 120)
+	end
+	if f.SetFrameStrata then f:SetFrameStrata("DIALOG") end
+	if f.SetToplevel then f:SetToplevel(true) end
 	f:EnableMouse(true)
-	local close = CreateSmallCloseButton(f, function() f:Hide() end)
+	local close = CreateSmallCloseButton(f, function() CQ.vendorDismissed = true; f:Hide() end)
 	if T and T.SkinBetterBags then
 		T.SkinBetterBags(f, { title = "Craft Queue · Vendor Buy", close = close })
 	elseif f.SetBackdrop then
@@ -2418,12 +3629,18 @@ function CQ:CreateVendorPrompt()
 		row:Hide()
 		f.rows[i] = row
 	end
+	-- "+N more" note for matches beyond the 6 visible rows (they are still included in Buy All).
+	local more = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+	more:SetPoint("TOPLEFT", f, "TOPLEFT", 14, -32 - 6 * 21 - 1)
+	more:SetJustifyH("LEFT")
+	more:Hide()
+	f.moreFs = more
 	local buy = T and T.CreateFrame and T.CreateFrame("Button", nil, f) or CreateFrame("Button", nil, f)
 	StyleGoldButton(buy, "Buy All", 130, 22, function() CQ:BuyVendorMatches() end)
 	buy:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 12, 10)
 	f.btnBuy = buy
 	local no = T and T.CreateFrame and T.CreateFrame("Button", nil, f) or CreateFrame("Button", nil, f)
-	StyleGoldButton(no, "No Thanks", 90, 22, function() f:Hide() end)
+	StyleGoldButton(no, "No Thanks", 90, 22, function() CQ.vendorDismissed = true; f:Hide() end)
 	no:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -12, 10)
 	f.btnNo = no
 	f:Hide()
@@ -2431,33 +3648,97 @@ function CQ:CreateVendorPrompt()
 	return f
 end
 
-function CQ:ShowVendorPrompt()
-	if Setting("promptVendorBuy") == false then self:HideVendorPrompt(); return false end
-	if #EnsureQueueDB() == 0 then self:HideVendorPrompt(); return false end
-	local matches = self:GetVendorMatches()
-	self.vendorMatches = matches
-	if #matches == 0 then self:HideVendorPrompt(); return false end
-	local f = self:CreateVendorPrompt()
-	if not f then return false end
-	local total = 0
-	for i = 1, 6 do
-		local row = f.rows[i]
-		local m = matches[i]
-		if m then
-			SetIconTexture(row.icon, m.icon)
-			row.nameFs:SetText(WHITE .. tostring(m.qty) .. "x|r " .. GOLD .. tostring(m.name) .. "|r")
-			row.costFs:SetText(Money(m.cost))
-			row:Show()
+local function PlaceVendorFrame(f)
+	local merchant = rawget(_G, "MerchantFrame")
+	if f.SetFrameStrata then f:SetFrameStrata("DIALOG") end
+	if merchant and f.ClearAllPoints then
+		f:ClearAllPoints()
+		local right = merchant.GetRight and merchant:GetRight()
+		local screenW = UIParent and UIParent.GetWidth and UIParent:GetWidth()
+		if type(right) == "number" and type(screenW) == "number" and right + 6 + VENDOR_W > screenW then
+			-- no room on the right: sit over the merchant window's top instead of off screen
+			f:SetPoint("TOP", merchant, "TOP", 0, -30)
 		else
-			row:Hide()
+			f:SetPoint("TOPLEFT", merchant, "TOPRIGHT", 6, 0)
 		end
 	end
-	for _, m in ipairs(matches) do total = total + (m.cost or 0) end
-	f:SetHeight(32 + math.min(6, #matches) * 21 + 44)
-	f.btnBuy:SetText("Buy All (" .. PlainMoney(total) .. ")")
-	f.btnBuy:SetAccent(true, false)
-	f:Show()
-	return true
+	if f.Raise then f:Raise() end
+end
+
+-- Returns shown(boolean), pending(boolean)
+function CQ:ShowVendorPrompt()
+	if Setting("promptVendorBuy") == false then self:HideVendorPrompt(); return false, false end
+	if self.vendorDismissed then return false, false end
+	-- Needed Shopping List mats (craft reagents and direct shopping items), even when the craft queue is empty.
+	local matches, pending = self:GetVendorMatches()
+	self.vendorMatches = matches
+	if #matches == 0 then self:HideVendorPrompt(); return false, pending end
+	-- Own panel first: always on top (DIALOG strata), clearly lists every matched item with Buy All / No Thanks.
+	local f = self:CreateVendorPrompt()
+	if f then
+		local total = 0
+		for i = 1, 6 do
+			local row = f.rows[i]
+			local m = matches[i]
+			if m then
+				SetIconTexture(row.icon, m.icon)
+				row.nameFs:SetText(WHITE .. tostring(m.qty) .. "x|r " .. GOLD .. tostring(m.name) .. "|r")
+				row.costFs:SetText(Money(m.cost))
+				row:Show()
+			else
+				row:Hide()
+			end
+		end
+		for _, m in ipairs(matches) do total = total + (m.cost or 0) end
+		local extra = 0
+		if f.moreFs then
+			if #matches > 6 then
+				f.moreFs:SetText(MUTED .. "+" .. (#matches - 6) .. " more (included in Buy All)|r")
+				f.moreFs:Show()
+				extra = 16
+			else
+				f.moreFs:Hide()
+			end
+		end
+		f:SetHeight(32 + math.min(6, #matches) * 21 + extra + 44)
+		f.btnBuy:SetText((#matches == 1 and "Buy (" or "Buy All (") .. PlainMoney(total) .. ")")
+		f.btnBuy:SetAccent(true, false)
+		PlaceVendorFrame(f)
+		f:Show()
+		self.vendorPopupShown = true
+		if type(StaticPopup_Hide) == "function" then pcall(StaticPopup_Hide, "UMBRALMARKET_VENDOR_BUY") end
+		return true, false
+	end
+	if type(StaticPopup_Show) == "function" and EnsureVendorPopup() then
+		local text = self:VendorPromptText(matches)
+		self.vendorPopupText = text
+		local okD, dlg = pcall(StaticPopup_Show, "UMBRALMARKET_VENDOR_BUY", text)
+		if okD and dlg then
+			self.vendorPopupShown = true
+			if type(dlg) == "table" then
+				if dlg.SetFrameStrata then pcall(dlg.SetFrameStrata, dlg, "DIALOG") end
+				if dlg.Raise then pcall(dlg.Raise, dlg) end
+			end
+			return true, false
+		end
+	end
+	return false, false
+end
+
+-- Merchant data can arrive a few frames after MERCHANT_SHOW without a MERCHANT_UPDATE; retry briefly.
+local VENDOR_RETRY_DELAYS = { 0.1, 0.25, 0.5, 1.0, 2.0 }
+local function ScheduleVendorRetries()
+	local timer = rawget(_G, "C_Timer")
+	if not (type(timer) == "table" and type(timer.After) == "function") then return end
+	CQ.vendorRetryGen = (CQ.vendorRetryGen or 0) + 1
+	local gen = CQ.vendorRetryGen
+	for _, delay in ipairs(VENDOR_RETRY_DELAYS) do
+		timer.After(delay, function()
+			if gen ~= CQ.vendorRetryGen or not CQ.merchantOpen or CQ.vendorDismissed then return end
+			if CQ.vendorPopupShown and CQ.vendorFrame and CQ.vendorFrame:IsShown() then return end
+			CQ:ShowVendorPrompt()
+		end)
+	end
 end
 
 if type(CreateFrame) == "function" then
@@ -2467,16 +3748,25 @@ if type(CreateFrame) == "function" then
 	pcall(mv.RegisterEvent, mv, "MERCHANT_UPDATE")
 	mv:SetScript("OnEvent", function(_, event)
 		if event == "MERCHANT_SHOW" then
-			CQ:ShowVendorPrompt()
+			CQ.vendorDismissed = false
+			CQ.vendorPopupShown = false
+			CQ.merchantOpen = true
+			local shown, pending = CQ:ShowVendorPrompt()
+			-- Retry briefly unless the player turned the prompt off or there is nothing left to buy.
+			if not shown and pending and not CQ.vendorDismissed then ScheduleVendorRetries() end
 		elseif event == "MERCHANT_UPDATE" then
-			if CQ.vendorFrame and CQ.vendorFrame.IsShown and CQ.vendorFrame:IsShown() then CQ:ShowVendorPrompt() end
+			-- Merchant items can arrive after MERCHANT_SHOW: offer then, unless the player already answered.
+			if CQ.merchantOpen ~= false and not CQ.vendorDismissed then CQ:ShowVendorPrompt() end
 		elseif event == "MERCHANT_CLOSED" then
+			CQ.merchantOpen = false
+			CQ.vendorRetryGen = (CQ.vendorRetryGen or 0) + 1
+			CQ.vendorDismissed = false
+			CQ.vendorPopupShown = false
 			CQ:HideVendorPrompt()
 		end
 	end)
 	CQ.vendorWatcher = mv
 end
-
 
 -- ---------------------------------------------------------------------------
 -- v1.1.0: Custom Shopping Lists (Favorites tab) + Direct AH Shopping items
@@ -3084,22 +4374,40 @@ function CQ:LayoutAHSections(sum)
 	f.craftHdr:SetShown(nRec > 0)
 	if nRec > 0 then y = y - 20 end
 	local shownRec = (nRec > 0 and not db.ahCraftSectionCollapsed) and math.min(nRec, AH_RECIPE_MAX) or 0
+	local recOverflow = math.max(0, nRec - shownRec)
+	if shownRec == 0 then recOverflow = 0 end
+	self.ahRecipeOverflow = recOverflow
+	local recOff = math.max(0, math.min(recOverflow, self.ahRecipeScroll or 0))
+	self.ahRecipeScroll = recOff
+	self.ahRecipeVisible = shownRec
+	local recTop = y
 	for i = 1, AH_RECIPE_MAX do
 		local row = f.recipeRows[i]
-		local rec = (i <= shownRec) and sum.recipes[i] or nil
+		local rec = (i <= shownRec) and sum.recipes[i + recOff] or nil
 		if rec then
 			row:ClearAllPoints()
-			row:SetPoint("TOPLEFT", f, "TOPLEFT", 12, y - (i - 1) * 21)
+			row:SetPoint("TOPLEFT", f, "TOPLEFT", 12, y - (i - 1) * AH_RECIPE_H)
 			row.entry = rec
+			row.queueIndex = i + recOff
 			row.nameFs:SetText(WHITE .. tostring(rec.count) .. "x|r " .. GOLD .. rec.name .. "|r")
 			row.profitFs:SetText(SignedProfit(rec.profitTotal))
 			row:Show()
 		else
 			row.entry = nil
+			row.queueIndex = nil
 			row:Hide()
 		end
 	end
-	y = y - shownRec * 21 - ((nRec > 0) and 4 or 0)
+	if f.recipeScrollBar then
+		f.recipeScrollBar:ClearAllPoints()
+		f.recipeScrollBar:SetPoint("TOPRIGHT", f, "TOPRIGHT", -4, recTop)
+		if shownRec > 0 then
+			UpdateSlimScrollBar(f.recipeScrollBar, nRec, shownRec, recOff, shownRec * AH_RECIPE_H)
+		else
+			f.recipeScrollBar:Hide()
+		end
+	end
+	y = y - shownRec * AH_RECIPE_H - ((nRec > 0) and 4 or 0)
 
 	-- Shopping List (direct items) section
 	local direct = sum.direct or {}
@@ -3150,4 +4458,259 @@ function CQ:LayoutAHSections(sum)
 		f.headerBar:ClearAllPoints()
 		f.headerBar:SetPoint("TOPLEFT", f, "TOPLEFT", 12, y)
 	end
+end
+
+-- ---------------------------------------------------------------------------
+-- Commodities Buy warning: live Total Price above the Shopping List estimate, or
+-- quantity above what the list still needs. Display-only: never hooks, wraps or
+-- replaces Blizzard's Buy button / purchase calls, so the secure buy flow is untouched.
+-- ---------------------------------------------------------------------------
+local BUY_WARN_AMBER = "|cffffb347"
+local BUY_WARN_SUB = "|cffb8a888"
+local BUY_WARN_MIN_OVER_PCT = 0.01
+local BUY_WARN_MIN_OVER_COPPER = 1000 -- 10s
+local BUY_WARN_ABS_COPPER = 5000 -- 50s, even when the percent is small
+local BUY_WARN_NOISE_COPPER = 100 -- under 1s is rounding noise
+
+-- Short plain money for the compact warning callout: "1g 40s", "1s 91c".
+local function ShortMoney(copper)
+	local v = floor(math.abs(tonumber(copper) or 0) + 0.5)
+	local g = floor(v / 10000)
+	local si = floor((v % 10000) / 100)
+	local c = v % 100
+	local parts = {}
+	if g > 0 then parts[#parts + 1] = g .. "g" end
+	if si > 0 then parts[#parts + 1] = si .. "s" end
+	if c > 0 or #parts == 0 then parts[#parts + 1] = c .. "c" end
+	return table.concat(parts, " ")
+end
+local BUY_WARN_RED = "|cfff06458"
+
+-- Pure calculation (unit tested). Returns nil when nothing to warn about.
+function CQ:ComputeBuyWarning(liveTotal, qty, estUnit, stillToBuy)
+	liveTotal = tonumber(liveTotal) or 0
+	qty = floor(tonumber(qty) or 0)
+	estUnit = tonumber(estUnit) or 0
+	stillToBuy = floor(tonumber(stillToBuy) or 0)
+	if qty <= 0 then return nil end
+	local lines = {}
+	local expected = estUnit * qty
+	local over = false
+	-- Warn when live total is meaningfully over the list estimate:
+	--   >= 1% AND >= 10s, or >= 50s absolute, or the average unit price is >= 1% over
+	--   (pulling across higher price tiers). Never on +0 or under 1s of rounding noise.
+	if estUnit > 0 and liveTotal > 0 and expected > 0 then
+		local diff = liveTotal - expected
+		if diff >= BUY_WARN_NOISE_COPPER then
+			local pctRaw = diff / expected
+			local liveUnit = liveTotal / qty
+			local unitOver = estUnit > 0 and (liveUnit - estUnit) / estUnit >= BUY_WARN_MIN_OVER_PCT
+			if (pctRaw >= BUY_WARN_MIN_OVER_PCT and diff >= BUY_WARN_MIN_OVER_COPPER)
+				or diff >= BUY_WARN_ABS_COPPER
+				or unitOver then
+				local pct = floor(pctRaw * 100 + 0.5)
+				local pctTxt = tostring(pct)
+				over = true
+				lines[#lines + 1] = {
+					kind = "price",
+					diff = diff, pct = pct, expected = expected, live = liveTotal,
+					text = string.format("Over list by +%s (+%s%%)", ShortMoney(diff), pctTxt),
+					sub = "List est: " .. ShortMoney(expected),
+					confirm = string.format("Over Shopping List by +%s (+%s%%) \226\128\148 are you sure?", ShortMoney(diff), pctTxt),
+				}
+			end
+		end
+	end
+	local overQty = false
+	if qty > stillToBuy then
+		overQty = true
+		lines[#lines + 1] = {
+			kind = "qty",
+			text = string.format("Buying %d (list needs %d)", qty, max(0, stillToBuy)),
+			confirm = string.format("Buying %d (list needs %d) \226\128\148 are you sure?", qty, max(0, stillToBuy)),
+		}
+	end
+	if #lines == 0 then return nil end
+	return { overPrice = over, overQty = overQty, lines = lines, expected = expected, live = liveTotal }
+end
+
+-- Shopping List entry for an item (craft reagents + direct shopping), or nil.
+function CQ:GetShoppingListEntry(itemID)
+	itemID = tonumber(itemID)
+	if not itemID then return nil end
+	local sum = self:GetReagentSummary()
+	if #sum.recipes == 0 and #(sum.direct or {}) == 0 then return nil end
+	for _, m in ipairs(sum.reagents) do
+		if m.itemID == itemID then return m end
+	end
+	return nil
+end
+
+local function ReadMoneyAmount(frame)
+	if not frame then return nil end
+	if type(frame.GetAmount) == "function" then
+		local ok, v = pcall(frame.GetAmount, frame)
+		if ok and type(v) == "number" then return v end
+	end
+	local md = frame.MoneyDisplayFrame
+	if md and type(md.GetAmount) == "function" then
+		local ok, v = pcall(md.GetAmount, md)
+		if ok and type(v) == "number" then return v end
+	end
+	return nil
+end
+
+local function MakeWarnText(parent, width)
+	-- Host on our own frame so this works even if the Blizzard parent lacks CreateFontString helpers,
+	-- and so the text draws above the buy panel.
+	local host = CreateFrame("Frame", nil, parent)
+	host:SetSize(width, 32)
+	-- Compact dark-tinted callout box with a thin muted border.
+	if host.SetBackdrop then
+		host:SetBackdrop({
+			bgFile = "Interface\\Buttons\\WHITE8X8",
+			edgeFile = "Interface\\Buttons\\WHITE8X8",
+			edgeSize = 1,
+			insets = { left = 1, right = 1, top = 1, bottom = 1 },
+		})
+		host:SetBackdropColor(0.18, 0.07, 0.07, 0.85)
+		host:SetBackdropBorderColor(0.75, 0.30, 0.24, 0.85)
+	end
+	if host.SetFrameLevel and parent.GetFrameLevel then host:SetFrameLevel((parent:GetFrameLevel() or 1) + 10) end
+	local fs = host:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+	fs.host = host
+	fs:SetWidth(width)
+	fs:SetJustifyH("CENTER")
+	if fs.SetWordWrap then fs:SetWordWrap(true) end
+	fs:SetPoint("TOP", host, "TOP", 0, -5)
+	fs:SetWidth(width - 12)
+	fs:Hide()
+	host:Hide()
+	return fs
+end
+
+local function SetWarnShown(fs, shown)
+	if not fs then return end
+	if shown then fs:Show() else fs:Hide() end
+	if fs.host then if shown then fs.host:Show() else fs.host:Hide() end end
+end
+
+function CQ:EnsureBuyWarningUI()
+	local ah = rawget(_G, "AuctionHouseFrame")
+	local cbf = ah and ah.CommoditiesBuyFrame
+	local bd = cbf and cbf.BuyDisplay
+	if not bd or type(CreateFrame) ~= "function" then return nil end
+	if not self.buyWarnFs then
+		-- Never wider than the Buy button (+24) and never over 240, centered under it,
+		-- so the callout stays inside BuyDisplay and never bleeds into the listings pane.
+		local bw = (bd.BuyButton and bd.BuyButton.GetWidth and bd.BuyButton:GetWidth()) or 196
+		if not bw or bw <= 0 then bw = 196 end
+		local w = math.min(bw + 24, 240)
+		local fs = MakeWarnText(bd, w)
+		fs.host.boxWidth = w
+		if bd.BuyButton then
+			fs.host:SetPoint("TOP", bd.BuyButton, "BOTTOM", 0, -6)
+		else
+			fs.host:SetPoint("BOTTOM", bd, "BOTTOM", 0, 60)
+		end
+		self.buyWarnFs = fs
+	end
+	local dlg = ah.BuyDialog
+	if dlg and not self.buyDlgWarnFs then
+		local dw = (dlg.GetWidth and dlg:GetWidth()) or 0
+		local w = (dw and dw > 40) and math.min(dw - 16, 240) or 240
+		local fs = MakeWarnText(dlg, w)
+		fs.host.boxWidth = w
+		fs.host:SetPoint("TOP", dlg, "BOTTOM", 0, -6)
+		self.buyDlgWarnFs = fs
+		if dlg.HookScript then
+			pcall(dlg.HookScript, dlg, "OnShow", function() CQ:UpdateBuyWarning() end)
+			pcall(dlg.HookScript, dlg, "OnHide", function() SetWarnShown(CQ.buyDlgWarnFs, false) end)
+		end
+	end
+	if not self.buyWarnTicker then
+		-- Poll while the buy page is visible so manual quantity edits update the warning too.
+		local ticker = CreateFrame("Frame")
+		local acc = 0
+		ticker:SetScript("OnUpdate", function(_, elapsed)
+			acc = acc + (elapsed or 0)
+			if acc < 0.15 then return end
+			acc = 0
+			if bd.IsShown and not bd:IsShown() then return end
+			CQ:UpdateBuyWarning()
+		end)
+		self.buyWarnTicker = ticker
+	end
+	return self.buyWarnFs
+end
+
+function CQ:UpdateBuyWarning()
+	local ah = rawget(_G, "AuctionHouseFrame")
+	local cbf = ah and ah.CommoditiesBuyFrame
+	local bd = cbf and cbf.BuyDisplay
+	if not bd then return nil end
+	self:EnsureBuyWarningUI()
+	local fs = self.buyWarnFs
+	local dfs = self.buyDlgWarnFs
+
+	local function hideAll()
+		SetWarnShown(fs, false)
+		SetWarnShown(dfs, false)
+		self.lastBuyWarning = nil
+	end
+
+	if (bd.IsShown and not bd:IsShown()) or (cbf.IsShown and not cbf:IsShown()) then hideAll(); return nil end
+	local itemID = nil
+	if type(bd.GetItemID) == "function" then
+		local ok, id = pcall(bd.GetItemID, bd)
+		if ok then itemID = tonumber(id) end
+	end
+	local entry = itemID and self:GetShoppingListEntry(itemID) or nil
+	if not entry then hideAll(); return nil end
+
+	local qi = bd.QuantityInput
+	local box = qi and (qi.InputBox or qi.EditBox)
+	local qty = 0
+	if qi and type(qi.GetQuantity) == "function" then
+		local ok, q = pcall(qi.GetQuantity, qi)
+		if ok then qty = tonumber(q) or 0 end
+	elseif box and box.GetNumber then
+		qty = tonumber(box:GetNumber()) or 0
+	end
+	local liveTotal = ReadMoneyAmount(bd.TotalPrice) or 0
+	local estUnit = entry.unitCost or 0
+	local still = entry.toBuy or max(0, (entry.need or 0) - (entry.have or 0))
+	local warn = self:ComputeBuyWarning(liveTotal, qty, estUnit, still)
+	self.lastBuyWarning = warn
+	if not warn then hideAll(); return nil end
+
+	if fs then
+		local parts, nLines = {}, 0
+		for _, l in ipairs(warn.lines) do
+			parts[#parts + 1] = (l.kind == "price" and BUY_WARN_RED or BUY_WARN_AMBER) .. l.text .. "|r"
+			nLines = nLines + 1
+			if l.sub then
+				parts[#parts + 1] = BUY_WARN_SUB .. l.sub .. "|r"
+				nLines = nLines + 1
+			end
+		end
+		fs:SetText(table.concat(parts, "\n"))
+		if fs.host then fs.host:SetHeight(10 + nLines * 13) end
+		SetWarnShown(fs, true)
+	end
+	local dlg = ah.BuyDialog
+	if dfs then
+		if dlg and dlg.IsShown and dlg:IsShown() then
+			local parts = {}
+			for _, l in ipairs(warn.lines) do
+				parts[#parts + 1] = BUY_WARN_RED .. l.confirm .. "|r"
+			end
+			dfs:SetText(table.concat(parts, "\n"))
+			if dfs.host then dfs.host:SetHeight(10 + #parts * 13) end
+			SetWarnShown(dfs, true)
+		else
+			SetWarnShown(dfs, false)
+		end
+	end
+	return warn
 end

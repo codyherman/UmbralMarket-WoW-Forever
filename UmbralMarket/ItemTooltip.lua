@@ -41,11 +41,152 @@ local function LiveCount(id, includeBank)
 end
 
 local function CurrentCharKey()
-	local name = UnitName and UnitName("player")
+	local name, surname
+	if UnitName then name, surname = UnitName("player") end
+	if (type(surname) ~= "string" or surname == "") and type(UnitNameUnmodified) == "function" then
+		local ok, n2, s2 = pcall(UnitNameUnmodified, "player")
+		if ok and type(s2) == "string" and s2 ~= "" then
+			surname = s2
+			if type(n2) == "string" and n2 ~= "" then name = name or n2 end
+		end
+	end
+	TT._surname = surname
 	local realm = GetRealmName and GetRealmName()
 	local faction = UnitFactionGroup and UnitFactionGroup("player")
 	if not (name and realm and faction) then return nil end
 	return name, faction, realm
+end
+
+-- TradeSkillMasterDB is huge (price history etc.). Walking every key of it with a pattern match
+-- for EVERY reagent lookup made each Shopping List / Queue refresh expensive, and a craft fires
+-- several refreshes. Index the per-character inventory tables once per (db, realm, faction, char)
+-- and reuse that short list.
+local tsmInvIndex
+local MarkCurrentChar
+local BestBagMatch
+local tsmVendorTables
+local function HasResolvedMe(list)
+	for _, e in ipairs(list) do
+		if e.isMe then return true end
+	end
+	return false
+end
+
+local function TSMInventoryTables(db, me, faction, realm)
+	local idx = tsmInvIndex
+	local surname = TT._surname
+	if idx and idx.db == db and idx.me == me and idx.faction == faction and idx.realm == realm and #idx.list > 0 then
+		if not idx.meResolved or idx.surname ~= surname then
+			MarkCurrentChar(idx.list, me, surname)
+			idx.surname = surname
+			idx.meResolved = HasResolvedMe(idx.list)
+		end
+		return idx.list
+	end
+	local list = {}
+	for k, v in pairs(db) do
+		if type(k) == "string" and type(v) == "table" then
+			local who, fac, rl, field = k:match("^s@(.-) %- (.-) %- (.-)@internalData@(%a+)$")
+			if who and rl and realm and rl:lower() == tostring(realm):lower()
+				and (not faction or fac:lower() == tostring(faction):lower())
+				and (field == "bagQuantity" or field == "bankQuantity" or field == "mailQuantity" or field == "auctionQuantity") then
+				list[#list + 1] = { v = v, field = field, who = who }
+			end
+		end
+	end
+	MarkCurrentChar(list, me, surname)
+	tsmInvIndex = { db = db, me = me, faction = faction, realm = realm, list = list, surname = surname, meResolved = HasResolvedMe(list) }
+	return list
+end
+
+-- Live bag contents of the current character: { [itemID] = count }, or nil if bags can't be read.
+local function LiveBagContents()
+	local numSlots = (C_Container and C_Container.GetContainerNumSlots) or GetContainerNumSlots
+	local getID = (C_Container and C_Container.GetContainerItemID) or GetContainerItemID
+	local getInfo = C_Container and C_Container.GetContainerItemInfo
+	if type(numSlots) ~= "function" or (type(getID) ~= "function" and type(getInfo) ~= "function") then return nil end
+	local out = {}
+	for bag = 0, 5 do
+		local ok, slots = pcall(numSlots, bag)
+		if ok and type(slots) == "number" then
+			for slot = 1, slots do
+				local id, count
+				if type(getInfo) == "function" then
+					local ok2, info = pcall(getInfo, bag, slot)
+					if ok2 and type(info) == "table" then id, count = tonumber(info.itemID), tonumber(info.stackCount) end
+				end
+				if not id and type(getID) == "function" then
+					local ok3, v = pcall(getID, bag, slot)
+					if ok3 then id = tonumber(v) end
+				end
+				if id then out[id] = (out[id] or 0) + (count or 1) end
+			end
+		end
+	end
+	return out
+end
+
+BestBagMatch = function(list, cands)
+	local live = LiveBagContents()
+	if not live or next(live) == nil then return nil end
+	local scores, saved = {}, {}
+	for _, w in ipairs(cands) do scores[w] = 0 end
+	for _, e in ipairs(list) do
+		if e.field == "bagQuantity" then
+			local w = tostring(e.who or ""):lower()
+			if scores[w] ~= nil then saved[w] = e.v end
+		end
+	end
+	for _, w in ipairs(cands) do
+		local t = saved[w]
+		if type(t) == "table" then
+			local score = 0
+			for id, n in pairs(live) do
+				local sn = tonumber(t["i:" .. id]) or 0
+				if sn == n then score = score + 2 elseif sn > 0 then score = score + 1 end
+			end
+			scores[w] = score
+		end
+	end
+	local best, bestScore, tie = nil, 0, false
+	for _, w in ipairs(cands) do
+		local sc = scores[w] or 0
+		if sc > bestScore then best, bestScore, tie = w, sc, false
+		elseif sc == bestScore and sc > 0 then tie = true end
+	end
+	if tie then return nil end
+	return best
+end
+
+-- Which TSM character is the one logged in? TSM keys use the full RP name ("Charm Trout") while
+-- UnitName("player") can return only the first name ("Charm"). Match exactly, by first + surname
+-- when the client gives one, or when exactly one saved character starts with "<first> ".
+MarkCurrentChar = function(list, me, surname)
+	local meL = tostring(me or ""):lower()
+	local fullL = (type(surname) == "string" and surname ~= "") and (meL .. " " .. surname:lower()) or nil
+	local exact = false
+	for _, e in ipairs(list) do
+		local w = tostring(e.who or ""):lower()
+		if meL ~= "" and (w == meL or (fullL and w == fullL)) then exact = true end
+	end
+	local prefixOnly
+	if not exact and meL ~= "" and not fullL then
+		local seen, n, cands = {}, 0, {}
+		for _, e in ipairs(list) do
+			local w = tostring(e.who or ""):lower()
+			if w:sub(1, #meL + 1) == meL .. " " and not seen[w] then
+				seen[w] = true; n = n + 1; prefixOnly = w; cands[#cands + 1] = w
+			end
+		end
+		if n ~= 1 then prefixOnly = nil end
+		-- Several saved characters share this first name ("Charm Trout" and "Charm Banker").
+		-- Pick the one whose saved bag contents best match what is in your bags right now.
+		if n > 1 then prefixOnly = BestBagMatch(list, cands) end
+	end
+	for _, e in ipairs(list) do
+		local w = tostring(e.who or ""):lower()
+		e.isMe = meL ~= "" and (w == meL or (fullL ~= nil and w == fullL) or (prefixOnly ~= nil and w == prefixOnly)) or false
+	end
 end
 
 local function TSMInventory(id)
@@ -55,13 +196,11 @@ local function TSMInventory(id)
 	local parts = { bags = 0, bank = 0, mail = 0, ah = 0 }
 	local foundMe, any = false, false
 	local key = "i:" .. id
-	for k, v in pairs(db) do
-		if type(k) == "string" and type(v) == "table" then
-			local who, fac, rl, field = k:match("^s@(.-) %- (.-) %- (.-)@internalData@(%a+)$")
-			if who and rl and realm and rl:lower() == tostring(realm):lower()
-				and (not faction or fac:lower() == tostring(faction):lower()) then
+	for _, e in ipairs(TSMInventoryTables(db, me, faction, realm)) do
+		do
+			local v, field, isMe = e.v, e.field, e.isMe
+			if true then
 				local n = tonumber(v[key]) or 0
-				local isMe = me and who:lower() == tostring(me):lower()
 				if field == "bagQuantity" then
 					any = true
 					if isMe then foundMe = true else parts.bags = parts.bags + n end
@@ -96,6 +235,78 @@ function TT:GetOnHand(id)
 	end
 	local total = parts.bags + parts.bank + parts.mail + parts.ah
 	return total, parts
+end
+
+-- Per-character, per-location on-hand breakdown, using the same rules as GetOnHand:
+-- current character bags are live; current bank is live once the bank was opened this session,
+-- otherwise TSM's saved bank count; alts and mail / auctions come from TSM.
+-- Returns { total = n, chars = { { name=, isMe=, bags=, bank=, mail=, ah= }, ... } } (current first).
+function TT:GetOnHandLocations(id)
+	id = tonumber(id)
+	if not id then return { total = 0, chars = {} } end
+	local me = UnitName and UnitName("player") or nil
+	local chars, order = {}, {}
+	local function Char(name, isMe)
+		local k = tostring(name or "?"):lower()
+		local c = chars[k]
+		if not c then
+			c = { name = name, isMe = isMe and true or false, bags = 0, bank = 0, mail = 0, ah = 0 }
+			chars[k] = c
+			order[#order + 1] = c
+		end
+		if isMe then c.isMe = true end
+		return c
+	end
+	local db = rawget(_G, "TradeSkillMasterDB")
+	local any = false
+	local myName
+	if type(db) == "table" then
+		local meK, faction, realm = CurrentCharKey()
+		local key = "i:" .. id
+		for _, e in ipairs(TSMInventoryTables(db, meK, faction, realm)) do
+			any = true
+			local n = tonumber(e.v[key]) or 0
+			local c = Char(e.who, e.isMe)
+			if e.isMe then myName = e.who end
+			if e.field == "bagQuantity" then
+				if not e.isMe then c.bags = c.bags + n end
+			elseif e.field == "bankQuantity" then
+				if not (e.isMe and bankSeen) then c.bank = c.bank + n end
+			elseif e.field == "mailQuantity" then
+				c.mail = c.mail + n
+			elseif e.field == "auctionQuantity" then
+				c.ah = c.ah + n
+			end
+		end
+	end
+	if not myName then
+		myName = me or "You"
+		if type(TT._surname) == "string" and TT._surname ~= "" and me then myName = me .. " " .. TT._surname end
+	end
+	local mine = Char(myName, true)
+	mine.isMe = true
+	local liveBags = LiveCount(id, false) or 0
+	mine.bags = mine.bags + liveBags
+	if any then
+		if bankSeen then
+			local liveAll = LiveCount(id, true) or liveBags
+			mine.bank = mine.bank + math.max(0, liveAll - liveBags)
+		end
+	else
+		local liveAll = LiveCount(id, true) or liveBags
+		mine.bank = mine.bank + math.max(0, liveAll - liveBags)
+	end
+	local out, total = {}, 0
+	for _, c in ipairs(order) do
+		local n = c.bags + c.bank + c.mail + c.ah
+		total = total + n
+		if n > 0 then out[#out + 1] = c end
+	end
+	table.sort(out, function(a, b)
+		if a.isMe ~= b.isMe then return a.isMe end
+		return tostring(a.name):lower() < tostring(b.name):lower()
+	end)
+	return { total = total, chars = out }
 end
 
 local function OnHandText(total, p)
@@ -181,11 +392,21 @@ function TT:GetVendorBuy(id)
 	end
 	local tsm = rawget(_G, "TradeSkillMasterDB")
 	if type(tsm) == "table" then
-		for k, t in pairs(tsm) do
-			if type(k) == "string" and type(t) == "table" and k:find("@internalData@vendorItems", 1, true) then
-				local v = Positive(t["i:" .. id])
-				if v then return v, "tsm" end
+		-- Same idea as the inventory index: find TSM's vendorItems tables once, not on every lookup.
+		local vt = tsmVendorTables
+		if not vt or vt.db ~= tsm or #vt.list == 0 then
+			local list = {}
+			for k, t in pairs(tsm) do
+				if type(k) == "string" and type(t) == "table" and k:find("@internalData@vendorItems", 1, true) then
+					list[#list + 1] = t
+				end
 			end
+			vt = { db = tsm, list = list }
+			tsmVendorTables = vt
+		end
+		for _, t in ipairs(vt.list) do
+			local v = Positive(t["i:" .. id])
+			if v then return v, "tsm" end
 		end
 	end
 	local v = TT.VENDOR_PRICES[id]
@@ -200,11 +421,62 @@ function NS.GetVendorBuyPrice(itemID)
 end
 
 -- Record unit prices of everything a vendor sells for plain gold (no extended cost).
+-- WoW Forever 1.60.1 (modern client): the global GetMerchantItemInfo is gone; merchant item data comes
+-- from C_MerchantFrame.GetItemInfo(index), which returns a table
+-- { name, texture, price, stackCount, numAvailable, isPurchasable, isUsable, hasExtendedCost, ... }.
+-- Legacy clients return those fields as separate values from GetMerchantItemInfo, where the 8th value
+-- (not the 7th, which is isUsable) is the extended-cost flag. Same reading rules as CraftQueue.lua.
+local function ReadMerchantPrice(cinfo, infoFn, i)
+	if type(cinfo) == "function" then
+		local ok, info = pcall(cinfo, i)
+		if ok and type(info) == "table" then
+			return info.price, info.stackCount, info.hasExtendedCost and true or false
+		end
+	end
+	if type(infoFn) == "function" then
+		local ok, a, _, price, quantity, _, _, _, extendedCost = pcall(infoFn, i)
+		if not ok then return nil end
+		if type(a) == "table" then
+			return a.price, a.stackCount, a.hasExtendedCost and true or false
+		end
+		return price, quantity, (extendedCost and extendedCost ~= 0) and true or false
+	end
+	return nil
+end
+
+local function MerchantItemIDFor(idFn, linkFn, i)
+	local id
+	if type(idFn) == "function" then
+		local okI, mid = pcall(idFn, i)
+		if okI then id = tonumber(mid) end
+	end
+	if not id and type(linkFn) == "function" then
+		local okL, link = pcall(linkFn, i)
+		if okL and type(link) == "string" then
+			id = tonumber(link:match("item:(%d+)"))
+			if not id then
+				local ci = rawget(_G, "C_Item")
+				if type(ci) == "table" and type(ci.GetItemInfoInstant) == "function" then
+					local okS, sid = pcall(ci.GetItemInfoInstant, link)
+					if okS then id = tonumber(sid) end
+				end
+			end
+		end
+	end
+	return id
+end
+
 function TT:ScanMerchant()
 	local numFn = rawget(_G, "GetMerchantNumItems")
 	local infoFn = rawget(_G, "GetMerchantItemInfo")
 	local linkFn = rawget(_G, "GetMerchantItemLink")
-	if not (numFn and infoFn and linkFn) then return 0 end
+	local idFn = rawget(_G, "GetMerchantItemID")
+	local costInfoFn = rawget(_G, "GetMerchantItemCostInfo")
+	local cm = rawget(_G, "C_MerchantFrame")
+	local cinfo = (type(cm) == "table") and cm.GetItemInfo or nil
+	if type(numFn) ~= "function" then return 0 end
+	if type(cinfo) ~= "function" and type(infoFn) ~= "function" then return 0 end
+	if type(linkFn) ~= "function" and type(idFn) ~= "function" then return 0 end
 	local db = rawget(_G, "UmbralMarketDB")
 	if type(db) ~= "table" then return 0 end
 	if type(db.vendorPrices) ~= "table" then db.vendorPrices = {} end
@@ -212,10 +484,13 @@ function TT:ScanMerchant()
 	if not okN or type(n) ~= "number" then return 0 end
 	local stored = 0
 	for i = 1, n do
-		local ok, _, _, price, quantity, _, _, _, extendedCost = pcall(infoFn, i)
-		if ok and type(price) == "number" and price > 0 and not (extendedCost and extendedCost ~= 0) then
-			local okL, link = pcall(linkFn, i)
-			local id = okL and type(link) == "string" and tonumber(link:match("item:(%d+)")) or nil
+		local price, quantity, extendedCost = ReadMerchantPrice(cinfo, infoFn, i)
+		if not extendedCost and type(costInfoFn) == "function" then
+			local okC, costCount = pcall(costInfoFn, i)
+			if okC and type(costCount) == "number" and costCount > 0 then extendedCost = true end
+		end
+		if type(price) == "number" and price > 0 and not extendedCost then
+			local id = MerchantItemIDFor(idFn, linkFn, i)
 			if id then
 				local q = (type(quantity) == "number" and quantity >= 1) and quantity or 1
 				db.vendorPrices[id] = math.floor(price / q)

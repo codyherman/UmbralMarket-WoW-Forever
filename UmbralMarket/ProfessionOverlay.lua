@@ -44,6 +44,7 @@ local cachedScan, cachedVendorNet, cachedPsSig
 -- byRowId: UmbralData internal row id (r.recipeId) -> row. Kept separate: internal ids collide with
 -- unrelated recipes' spell ids (e.g. Shadoweave Mask id=6617 vs Rage Potion spell=6617).
 local bySpellId, byRowId, byItemId, byName = {}, {}, {}, {}
+local outputShared = {}
 local profitCache = {}
 local FALSE_SENTINEL = {}
 
@@ -70,6 +71,7 @@ local function EnsureIndex()
 	indexReady = true
 	cachedScan, cachedVendorNet, cachedPsSig = scan, vendorNet, psSig
 	bySpellId, byRowId, byItemId, byName = {}, {}, {}, {}
+	outputShared = {}
 	profitCache = {}
 	if type(CT.GetAllRows) ~= "function" then return end
 	local ok, rows = pcall(CT.GetAllRows, CT)
@@ -81,7 +83,8 @@ local function EnsureIndex()
 		local r = rows[i]
 		if r.spell and not bySpellId[r.spell] then bySpellId[r.spell] = r end
 		if r.recipeId and not byRowId[r.recipeId] then byRowId[r.recipeId] = r end
-		if r.id and not byItemId[r.id] then byItemId[r.id] = r end
+		if r.id and not byItemId[r.id] then byItemId[r.id] = r
+		elseif r.id and byItemId[r.id] ~= r and byItemId[r.id].recipeId ~= r.recipeId then outputShared[r.id] = true end
 		if r.name and not byName[r.name] then byName[r.name] = r end
 		if r.prodName and not byName[r.prodName] then byName[r.prodName] = r end
 	end
@@ -90,6 +93,7 @@ end
 function PO:Invalidate()
 	indexReady = false
 	bySpellId, byRowId, byItemId, byName = {}, {}, {}, {}
+	outputShared = {}
 	profitCache = {}
 	self.nativeSig = nil
 end
@@ -100,11 +104,22 @@ function PO:FindRow(recipeID, itemID, name)
 	itemID = tonumber(itemID)
 	-- 1) exact WoW spell id (never shadowed by another row's internal id)
 	if recipeID and bySpellId[recipeID] then return bySpellId[recipeID] end
-	-- 2) exact output item id
-	if itemID and byItemId[itemID] then return byItemId[itemID] end
-	-- 3) exact recipe / product name
+	-- 2) exact recipe name (WAA-53: a recipe name identifies the recipe; the output item
+	--    can be shared, e.g. Transmute: Iron to Gold and Smelt Gold both make Gold Bar)
+	if name and byName[name] and byName[name].name == name then return byName[name] end
+	-- 3) exact output item id, unless several recipes make that item and none is this recipeID
+	if itemID and byItemId[itemID] then
+		local row = byItemId[itemID]
+		local shared = outputShared and outputShared[itemID]
+		if not shared or not recipeID or row.recipeId == recipeID or row.spell == recipeID then return row end
+		-- shared output and recipeID matches none of them: try the internal row id below,
+		-- otherwise leave it unresolved rather than borrowing another recipe's reagents.
+		if recipeID and byRowId[recipeID] then return byRowId[recipeID] end
+		return nil
+	end
+	-- 4) product / recipe name
 	if name and byName[name] then return byName[name] end
-	-- 4) last resort: internal UmbralData row id
+	-- 5) last resort: internal UmbralData row id
 	if recipeID and byRowId[recipeID] then return byRowId[recipeID] end
 	return nil
 end
@@ -132,7 +147,10 @@ function PO:GetProfit(recipeID, itemID, name)
 	local res
 	if r and type(r.profit) == "number" then
 		local sellNet = r.sellTotal and (r.soldToVendor and r.sellTotal or floor(r.sellTotal * 0.95 + 0.5)) or nil
-		res = { profit = r.profit, margin = r.margin, matsCost = r.matsCost, sellNet = sellNet, row = r }
+		-- spd / sr: Umbral Market sold-per-day and sale rate of the crafted item (same fields the
+		-- Crafts / Market tables use). nil when the snapshot has no value for it.
+		res = { profit = r.profit, margin = r.margin, matsCost = r.matsCost, sellNet = sellNet, row = r,
+			spd = tonumber(r.spd), sr = tonumber(r.sr) }
 	end
 	if ckey ~= nil then
 		profitCache[ckey] = res or FALSE_SENTINEL
@@ -148,6 +166,35 @@ function PO:SummaryLines(p)
 	local sellLine = "|cffc9a36bSell (net):|r " .. (p.sellNet and NS.FormatMoney(p.sellNet, true) or "--")
 	local profitLine = "|cffc9a36bProfit:|r " .. Signed(p.profit) .. pct
 	return costLine, sellLine, profitLine
+end
+
+-- Sell rate line for the detail summary: "Sell rate: 51% (4.2/day)".
+-- sr is a 0..1 sale rate, spd is units sold per day (Umbral Market snapshot, carried on the
+-- CraftsTab row). Percent is rounded like the Market "Sale %" column; sold/day uses the same
+-- one-decimal / integer-at-100+ format as the Sold / Day column. A value of 0 or less counts as
+-- no data (the snapshot writes 0 when an item has no sale history). Returns nil when neither exists.
+function PO:SellRateLine(p)
+	if type(p) ~= "table" then return nil end
+	local row = type(p.row) == "table" and p.row or nil
+	local sr = tonumber(p.sr) or (row and tonumber(row.sr)) or nil
+	local spd = tonumber(p.spd) or (row and tonumber(row.spd)) or nil
+	if sr and sr <= 0 then sr = nil end
+	if spd and spd <= 0 then spd = nil end
+	if not sr and not spd then return nil end
+	local pctTxt = sr and (tostring(floor(sr * 100 + 0.5)) .. "%") or nil
+	local spdTxt = nil
+	if spd then
+		spdTxt = ((spd >= 100 and NS.FormatInt) and NS.FormatInt(spd) or string.format("%.1f", spd)) .. "/day"
+	end
+	local value
+	if pctTxt and spdTxt then
+		value = "|cffcdbfa7" .. pctTxt .. "|r |cff8f8472(" .. spdTxt .. ")|r"
+	elseif pctTxt then
+		value = "|cffcdbfa7" .. pctTxt .. "|r"
+	else
+		value = "|cffcdbfa7" .. spdTxt .. "|r"
+	end
+	return "|cffc9a36bSell rate:|r " .. value
 end
 
 -- Newline-joined form (kept for callers that want all three lines as one string).
@@ -222,6 +269,8 @@ local function HideSummary(form)
 	if form.umCostFS then form.umCostFS:Hide() end
 	if form.umSellFS then form.umSellFS:Hide() end
 	if form.umProfitFS then form.umProfitFS:Hide() end
+	if form.umSellRateFS then form.umSellRateFS:Hide() end
+	form.umSellRateShown = false
 	if form.umSummary and form.umSummary ~= form.umProfitFS then form.umSummary:Hide() end
 end
 PO.HideSummary = function(_, form) if form then HideSummary(form) end end
@@ -236,8 +285,11 @@ function PO:UpdateSchematic(form, recipeInfo)
 		form.umCostFS = self:CreateSummaryLine(form)
 		form.umSellFS = self:CreateSummaryLine(form)
 		form.umProfitFS = self:CreateSummaryLine(form)
+		form.umSellRateFS = self:CreateSummaryLine(form)
 		form.umSummary = form.umProfitFS -- bottom line, kept for older callers
 		self:PlaceSummary(form)
+	elseif not form.umSellRateFS and type(form.CreateFontString) == "function" then
+		form.umSellRateFS = self:CreateSummaryLine(form)
 	end
 	local info = recipeInfo
 	if not info and type(form.GetRecipeInfo) == "function" then
@@ -268,6 +320,22 @@ function PO:UpdateSchematic(form, recipeInfo)
 	form.umCostFS:Show()
 	form.umSellFS:Show()
 	form.umProfitFS:Show()
+	-- Optional 4th line under Profit. Shown only when the item has sell-rate data; otherwise the
+	-- three lines stay flush at SUMMARY_BOTTOM with no empty gap.
+	local rateLine = self:SellRateLine(p)
+	if rateLine and not form.umSellRateFS and type(form.CreateFontString) == "function" then
+		form.umSellRateFS = self:CreateSummaryLine(form)
+	end
+	form.umSellRateShown = rateLine ~= nil and form.umSellRateFS ~= nil
+	if form.umSellRateFS then
+		if form.umSellRateShown then
+			form.umSellRateFS:SetText(rateLine)
+			form.umSellRateFS:Show()
+		else
+			form.umSellRateFS:Hide()
+		end
+	end
+	self:PlaceSummary(form)
 end
 
 function PO:RefreshProfession()
@@ -284,15 +352,74 @@ function PO:RefreshProfession()
 	self:UpdateScanLabel()
 end
 
+PO.LIST_REFRESH_COALESCE_SEC = 0.35
+local NodeChildren, NodeCollapsed, NodeDataOf -- defined with the list tree reader below
+
+local function PlayerMidCast()
+	if type(UnitCastingInfo) == "function" then
+		local ok, name = pcall(UnitCastingInfo, "player")
+		if ok and name then return true end
+	end
+	return false
+end
+
+-- Cheap signature of Blizzard's recipe list (categories, collapse state, recipe ids) that does NOT
+-- compute any profit. Crafting only changes reagent counts, so the signature stays the same and
+-- the sorted/filtered overlay does not need a full ReadTree + re-sort + redraw.
+local function SourceSig(dataProvider)
+	if type(dataProvider) ~= "table" then return nil end
+	local root = dataProvider
+	if type(dataProvider.GetRootNode) == "function" then
+		local ok, r = pcall(dataProvider.GetRootNode, dataProvider)
+		if not ok or not r then return nil end
+		root = r
+	end
+	local out = {}
+	local function walk(node, depth)
+		for _, child in ipairs(NodeChildren(node)) do
+			local d = NodeDataOf(child)
+			if type(d) == "table" and d.categoryInfo then
+				local ci = d.categoryInfo
+				out[#out + 1] = "c" .. tostring(ci.categoryID or (depth .. ":" .. tostring(ci.name or ""))) .. (NodeCollapsed(child) and "-" or "+")
+				walk(child, depth + 1)
+				out[#out + 1] = "."
+			elseif type(d) == "table" and d.recipeInfo and d.recipeInfo.recipeID then
+				out[#out + 1] = "r" .. tostring(d.recipeInfo.recipeID)
+			elseif type(d) == "table" and d.isDivider then
+				out[#out + 1] = "d"
+			elseif type(d) == "table" and (d.topPadding or d.bottomPadding) then
+				out[#out + 1] = "p"
+			end
+		end
+	end
+	walk(root, 0)
+	return table.concat(out)
+end
+PO.SourceSig = SourceSig
+
 function PO:ScheduleListRefresh()
 	if not (self.overlay and self.overlay:IsShown()) then return end
 	if C_Timer and type(C_Timer.After) == "function" then
 		if self.listRefreshPending then return end
 		self.listRefreshPending = true
-		C_Timer.After(0, function()
+		local function run()
+			if not (PO.overlay and PO.overlay:IsShown()) then PO.listRefreshPending = false; return end
+			-- Mid-craft: wait until the cast ends instead of rebuilding between two potions.
+			if PlayerMidCast() then
+				C_Timer.After(PO.LIST_REFRESH_COALESCE_SEC, run)
+				return
+			end
 			PO.listRefreshPending = false
-			if PO.overlay and PO.overlay:IsShown() then PO:RefreshList() end
-		end)
+			local dp = PO.lastDataProvider or PO:CurrentDataProvider()
+			local sig = SourceSig(dp)
+			if sig and PO.sourceSig == sig and PO.displayRows and PO.cachedTree then
+				-- Same recipes / categories as the last build: only reagent counts changed.
+				PO:UpdateSelection()
+				return
+			end
+			PO:RefreshList()
+		end
+		C_Timer.After(PO.LIST_REFRESH_COALESCE_SEC, run)
 	else
 		self:RefreshList()
 	end
@@ -443,7 +570,7 @@ function PO:RecipeMetrics(info)
 	}
 end
 
-local function NodeChildren(node)
+NodeChildren = function(node)
 	if type(node) ~= "table" then return {} end
 	if type(node.GetNodes) == "function" then
 		local ok, n = pcall(node.GetNodes, node)
@@ -452,7 +579,7 @@ local function NodeChildren(node)
 	return node.nodes or {}
 end
 
-local function NodeCollapsed(node)
+NodeCollapsed = function(node)
 	if type(node) == "table" and type(node.IsCollapsed) == "function" then
 		local ok, c = pcall(node.IsCollapsed, node)
 		if ok then return c and true or false end
@@ -460,7 +587,7 @@ local function NodeCollapsed(node)
 	return (type(node) == "table" and node.collapsed) and true or false
 end
 
-local function NodeDataOf(node)
+NodeDataOf = function(node)
 	if type(node) ~= "table" then return nil end
 	if type(node.GetData) == "function" then
 		local ok, d = pcall(node.GetData, node)
@@ -668,7 +795,7 @@ function PO:QuickQueue(recipe, qty)
 	if row then
 		payload = { id = row.id, recipeId = row.recipeId or recipeID, spell = row.spell, name = row.name, prof = row.prof, icon = row.icon }
 	elseif itemID then
-		payload = { id = itemID, recipeId = recipeID, name = name, icon = icon }
+		payload = { id = itemID, recipeId = recipeID, spell = recipeID, name = name, icon = icon }
 	else
 		return false
 	end
@@ -1326,14 +1453,14 @@ function PO:EnsureDetailQueue(form)
 	return b
 end
 
--- Places the stacked Cost / Sell (net) / Profit lines so they never sit on the Track Recipe checkbox
+-- Places the stacked Cost / Sell (net) / Profit (/ Sell rate) lines so they never sit on the Track Recipe checkbox
 -- or the [ qty ] [ Add to Queue ] row. Track Recipe sits at the bottom-right of the detail pane on
 -- WoW Forever, so the lines go on their own rows above the queue row, left aligned.
 --
 -- Three separate single-line FontStrings, not one multi-line FontString: with SetWordWrap(false)
 -- WoW Forever draws newline-separated text as ONE line and truncates the rest with "...", which cut
 -- off Sell (net) and Profit entirely.
-PO.SUMMARY_BOTTOM = 54   -- bottom of the Profit line (queue row: bottom 24 + height 22 = top 46)
+PO.SUMMARY_BOTTOM = 54   -- bottom of the lowest summary line (Profit, or Sell rate when shown) (queue row: bottom 24 + height 22 = top 46)
 PO.SUMMARY_GAP = 4       -- gap between stacked lines
 PO.SUMMARY_WIDTH = 340   -- generous single-line width so a long gold value never clips
 PO.SUMMARY_FONT_SIZE = 16
@@ -1376,17 +1503,31 @@ function PO:PlaceSummary(form, fs)
 	end
 	local profitFS, sellFS, costFS = form.umProfitFS, form.umSellFS, form.umCostFS
 	if not (profitFS and sellFS and costFS) then return end
+	local rateFS = form.umSellRateFS
+	local rateOn = rateFS ~= nil and form.umSellRateShown == true
+	if rateFS then
+		rateFS:ClearAllPoints()
+		rateFS:SetPoint("BOTTOMLEFT", form, "BOTTOMLEFT", 14, PO.SUMMARY_BOTTOM)
+		rateFS.umPlacement = "aboveTrack"
+	end
 	profitFS:ClearAllPoints()
-	profitFS:SetPoint("BOTTOMLEFT", form, "BOTTOMLEFT", 14, PO.SUMMARY_BOTTOM)
+	if rateOn then
+		-- Sell rate takes the bottom slot; Cost / Sell / Profit shift up by exactly one line.
+		profitFS:SetPoint("BOTTOMLEFT", rateFS, "TOPLEFT", 0, PO.SUMMARY_GAP)
+	else
+		profitFS:SetPoint("BOTTOMLEFT", form, "BOTTOMLEFT", 14, PO.SUMMARY_BOTTOM)
+	end
 	sellFS:ClearAllPoints()
 	sellFS:SetPoint("BOTTOMLEFT", profitFS, "TOPLEFT", 0, PO.SUMMARY_GAP)
 	costFS:ClearAllPoints()
 	costFS:SetPoint("BOTTOMLEFT", sellFS, "TOPLEFT", 0, PO.SUMMARY_GAP)
-	for _, line in ipairs({ costFS, sellFS, profitFS }) do
+	for _, line in ipairs({ costFS, sellFS, profitFS, rateFS }) do
+	  if line then
 		if line.SetJustifyH then line:SetJustifyH("LEFT") end
 		if line.SetWordWrap then line:SetWordWrap(false) end
 		if line.SetWidth then line:SetWidth(PO.SUMMARY_WIDTH) end
 		line.umPlacement = "aboveTrack"
+	  end
 	end
 end
 
@@ -1409,6 +1550,7 @@ function PO:RefreshList()
 	if not f then return end
 	local dp = self.lastDataProvider or self:CurrentDataProvider()
 	local tree = self:ReadTree(dp)
+	self.sourceSig = SourceSig(dp)
 	self.cachedTree = tree
 	self.displayRows, self.filteredTree = self:BuildDisplayRows(tree, {
 		mode = self:GetSortMode(), asc = self:GetSortAsc(), onlyProfit = self:GetOnlyProfit(), collapsed = self.collapsed,

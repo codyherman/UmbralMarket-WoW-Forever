@@ -2117,7 +2117,7 @@ end
 function CT:UpdateQueueBadge()
 	local it = self.selected
 	local n = 0
-	if it and it.id and NS.CraftQueue and NS.CraftQueue.GetCount then n = NS.CraftQueue:GetCount(it.id) or 0 end
+	if it and it.id and NS.CraftQueue and NS.CraftQueue.GetCount then n = NS.CraftQueue:GetCount(it) or 0 end
 	if self.detSub and self.detSubBase and it then
 		self.detSub:SetText(self.detSubBase .. (n > 0 and ("  |cff33cccc· Queued: " .. tostring(n) .. "|r") or ""))
 	end
