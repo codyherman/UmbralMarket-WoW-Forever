@@ -2,6 +2,12 @@
 
 All notable changes to **UmbralMarket** are documented here.
 
+## [1.2.2] - 2026-12-28
+### Fixed
+- **Post-Auction House FPS drop:** the commodity buy-warning poller no longer keeps running after closing the Auction House from a commodity buy page.
+- **Faster Auction House searches and item tooltips:** recipe lookups are indexed, and Craft Queue reagent summaries and TSM realm lookups are cached.
+- **TSM realm resolution:** fixed a ruleset-matching edge case.
+
 ## [1.2.1] - 2026-12-27
 ### Changed
 - **Website link:** the addon's website link (`X-Website`) now points to the Tradewind CurseForge page (https://www.curseforge.com/wow/addons/tradewind).
