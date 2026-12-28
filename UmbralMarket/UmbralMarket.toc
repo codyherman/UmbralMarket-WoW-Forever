@@ -7,7 +7,7 @@
 ## SavedVariables: UmbralMarketDB
 ## OptionalDeps: TradeSkillMaster
 ## X-Category: Auction & Economy
-## X-Website: https://www.curseforge.com/wow/addons/umbral-market
+## X-Website: https://www.curseforge.com/wow/addons/tradewind
 
 Core.lua
 Data\UmbralMultiData.lua
