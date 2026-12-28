@@ -1099,7 +1099,7 @@ function CQ:SearchReagent(itemID, itemName, needQty)
 	local ah = rawget(_G, "AuctionHouseFrame") or rawget(_G, "AuctionFrame")
 	if not (ah and ah.IsShown and ah:IsShown()) then return false end
 	if NS.UmbralScan and NS.UmbralScan.running then
-		if NS.Print then NS.Print("Wait for UmbralScan to finish before searching.") end
+		if NS.Print then NS.Print("Wait for Tradewind Scan to finish before searching.") end
 		return false
 	end
 	local qty = floor(tonumber(needQty) or 0)
@@ -1759,7 +1759,7 @@ function CQ:CreateAHPanel()
 		f:Hide()
 	end)
 	if T and T.SkinBetterBags then
-		T.SkinBetterBags(f, { title = "UmbralMarket · Craft Queue", close = closeBtn })
+		T.SkinBetterBags(f, { title = "Tradewind · Craft Queue", close = closeBtn })
 	elseif f.SetBackdrop then
 		f:SetBackdrop({
 			bgFile = "Interface\\Buttons\\WHITE8X8",
@@ -2273,7 +2273,7 @@ function CQ:CreateProfPanel()
 	emptyFs:SetPoint("TOP", f, "TOP", 0, -60)
 	emptyFs:SetWidth(PROF_W - 40)
 	emptyFs:SetJustifyH("CENTER")
-	emptyFs:SetText(MUTED .. "No recipes queued yet.\nSelect a recipe and use Add to Queue, or add from UmbralMarket's Crafts tab.|r")
+	emptyFs:SetText(MUTED .. "No recipes queued yet.\nSelect a recipe and use Add to Queue, or add from Tradewind's Crafts tab.|r")
 	f.emptyFs = emptyFs
 
 	-- Scrollable list area (clips rows; mouse wheel scrolls)

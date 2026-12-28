@@ -56,11 +56,14 @@ local function ComputeTrendTag(series7, nowPrice, weekMed, pct)
 end
 
 function E:Build()
-	-- v1.0.8: keep an hourly price snapshot history for the 24h / 3d charts
-	if self.RecordHourlySnapshot then pcall(self.RecordHourlySnapshot, self, UmbralMarketData) end
-	local raw = UmbralMarketData
+	local raw = NS.GetMarketData()
+	-- v1.0.8: keep an hourly price snapshot history for the 24h / 3d charts (scoped per house)
+	if self.RecordHourlySnapshot then pcall(self.RecordHourlySnapshot, self, raw) end
 	if not raw or not raw.items then
 		self.ready = false
+		-- Drop the previous snapshot's meta so the header, tooltips and freshness labels
+		-- describe the selected house instead of a stale or other-house snapshot.
+		self.meta = nil
 		self.allItems = {}
 		self.byId = {}
 		self.cheap = {}
@@ -70,6 +73,11 @@ function E:Build()
 		self.cooldowns = {}
 		self.crafts = {}
 		self.tiles = {}
+		-- Also drop every other field a previous build filled from its snapshot, so raid
+		-- prices, chart day stamps and gold/day scaling never carry over from another house.
+		self.raidCost = nil
+		self.days = {}
+		self.maxGpd = 1
 		return
 	end
 
@@ -81,8 +89,18 @@ function E:Build()
 
 	local maxGpd = 1
 
+	local useFallback = NS.GetPreferredPrice and ((NS.UsesCustomOrStalePriceSource and NS.UsesCustomOrStalePriceSource()) or (NS.IsDefaultPriceSources and not NS.IsDefaultPriceSources()))
+	local totalDays = #self.days
 	for id, r in pairs(raw.items) do
 		local mkt = r.mkt or 0
+		local priceSource = "umbral"
+		if useFallback then
+			local ok, p, src = pcall(NS.GetPreferredPrice, id, mkt)
+			if ok and type(p) == "number" and p > 0 then
+				mkt = p
+				priceSource = src or priceSource
+			end
+		end
 		local avg = r.avg or 0
 		local spd = r.spd or 0
 		local qty = r.qty or 0
@@ -96,8 +114,12 @@ function E:Build()
 		end
 		local gpd = effectivePrice * spd
 
-		local p7, q7 = ExtractWindow(r.h, 7)
-		local p43, _ = ExtractWindow(r.h, 43)
+		local p7, q7
+		if NS.ExtractRecentHistory then
+			p7, q7 = NS.ExtractRecentHistory(r, totalDays, 7)
+		else
+			p7, q7 = ExtractWindow(r.h, 7)
+		end
 
 		local spark7 = {}
 		for i = 1, #p7 do spark7[i] = p7[i] end
@@ -150,6 +172,7 @@ function E:Build()
 			catLabel = catLabel,
 			minp = r.minp or 0,
 			mkt = mkt,
+			snapMkt = r.mkt or 0,
 			med = r.med or 0,
 			qty = qty,
 			n = nListings,
@@ -168,12 +191,11 @@ function E:Build()
 			stockRatio = stockRatio,
 			isSellingOut = isSellingOut,
 			isUrgent = isUrgent,
+			priceSource = priceSource,
 			spark7 = spark7,
-			hist43 = p43,
-			rawH = r.h,
 		}
 
-		self:BuildHistory(item, r, raw)
+		-- Chart history (item.daily / item.hourly) is built lazily in GetRangeSeries() to keep login memory low.
 		self.allItems[#self.allItems + 1] = item
 		self.byId[id] = item
 		if not isOutlier and gpd > maxGpd then maxGpd = gpd end
@@ -396,7 +418,19 @@ local function CollectHourly(raw, r)
 	end
 	end
 	CompactHourly(raw.hourly, r.id, add)
-	CompactHourly(NS.db and NS.db.hourlySnap, r.id, add)
+	local activeKey = (raw and NS.HouseKeyFromMeta and NS.HouseKeyFromMeta(raw.meta)) or (NS.GetSelectedHouseKey and NS.GetSelectedHouseKey()) or nil
+	local hStore
+	if NS.db then
+		if activeKey and type(NS.db.hourlySnapByHouse) == "table" and type(NS.db.hourlySnapByHouse[activeKey]) == "table" then
+			hStore = NS.db.hourlySnapByHouse[activeKey]
+		elseif type(NS.db.hourlySnap) == "table" then
+			local legacyKey = NS.db.hourlySnap.houseKey or NS.DEFAULT_HOUSE_KEY or "us:E:alliance"
+			if (not activeKey) or legacyKey == activeKey then
+				hStore = NS.db.hourlySnap
+			end
+		end
+	end
+	CompactHourly(hStore, r.id, add)
 	if #out == 0 then return nil end
 	table.sort(out, function(a, b) return a.t < b.t end)
 	return out
@@ -404,35 +438,56 @@ end
 
 -- v1.0.8: remember this hourly scan's market price of every tracked item in SavedVariables, so the
 -- 24h / 3d charts get hourly points even before the updater has written its own hourly history.
-local HOURLY_KEEP = 8 * 86400
+local HOURLY_KEEP = 3 * 86400 -- 72h covers 24h & 3d charts while keeping SavedVariables compact
+local HOURLY_MAX_SNAPS = 72
 function E:RecordHourlySnapshot(raw)
 	local db = NS.db
 	if type(db) ~= "table" or type(raw) ~= "table" or type(raw.items) ~= "table" then return false end
 	local ts = raw.meta and (raw.meta.ts or raw.meta.scanned)
 	if type(ts) ~= "number" or ts <= 0 then return false end
-	local h = db.hourlySnap
+	local houseKey = (NS.HouseKeyFromMeta and NS.HouseKeyFromMeta(raw.meta)) or (NS.GetSelectedHouseKey and NS.GetSelectedHouseKey()) or "us:E:alliance"
+	if type(db.hourlySnapByHouse) ~= "table" then db.hourlySnapByHouse = {} end
+	-- One-time migration of legacy single-house db.hourlySnap into its own house bucket
+	if type(db.hourlySnap) == "table" and type(db.hourlySnap.ts) == "table" and #db.hourlySnap.ts > 0 then
+		local legacyKey = db.hourlySnap.houseKey or NS.DEFAULT_HOUSE_KEY or "us:E:alliance"
+		if not db.hourlySnapByHouse[legacyKey] then
+			db.hourlySnapByHouse[legacyKey] = db.hourlySnap
+			db.hourlySnapByHouse[legacyKey].houseKey = legacyKey
+		end
+	end
+	local h = db.hourlySnapByHouse[houseKey]
 	if type(h) ~= "table" or type(h.ts) ~= "table" or type(h.items) ~= "table" then
-		h = { ts = {}, items = {} }
-		db.hourlySnap = h
+		h = { ts = {}, items = {}, houseKey = houseKey }
+		db.hourlySnapByHouse[houseKey] = h
+	end
+	-- Keep db.hourlySnap synced to the active house for backward-compatible callers/tests
+	db.hourlySnap = h
+	-- Skip duplicating into SavedVariables when the updater already provides raw.hourly for this timestamp
+	if type(raw.hourly) == "table" and type(raw.hourly.ts) == "table" and #raw.hourly.ts > 0 then
+		if raw.hourly.ts[#raw.hourly.ts] == ts then return false end
 	end
 	for _, t in ipairs(h.ts) do if t == ts then return false end end
 	local n = #h.ts
 	if n > 0 and ts < h.ts[n] then return false end -- older data than what is stored
+	local favs = type(db.favorites) == "table" and db.favorites or nil
 	h.ts[n + 1] = ts
 	for id, r in pairs(raw.items) do
 		if type(id) == "number" and type(r) == "table" then
+			local mkt = type(r.mkt) == "number" and r.mkt or 0
+			local active = mkt > 0 and ((r.spd or 0) > 0 or (r.qty or 0) >= 3 or (favs and favs[id]))
 			local series = h.items[id]
-			if type(series) ~= "table" then series = {}; h.items[id] = series end
-			for i = #series + 1, n do series[i] = false end
-			if type(r.mkt) == "number" and r.mkt > 0 then
-				-- v1.1.0: remember how many were listed too ({price, listed})
-				if type(r.qty) == "number" and r.qty >= 0 then
-					series[n + 1] = { r.mkt, r.qty }
+			if active or type(series) == "table" then
+				if type(series) ~= "table" then series = {}; h.items[id] = series end
+				for i = #series + 1, n do series[i] = false end
+				if mkt > 0 then
+					if type(r.qty) == "number" and r.qty > 0 then
+						series[n + 1] = { mkt, r.qty }
+					else
+						series[n + 1] = mkt
+					end
 				else
-					series[n + 1] = r.mkt
+					series[n + 1] = false
 				end
-			else
-				series[n + 1] = false
 			end
 		end
 	end
@@ -440,16 +495,21 @@ function E:RecordHourlySnapshot(raw)
 		if type(series) ~= "table" then h.items[id] = nil
 		else for i = #series + 1, n + 1 do series[i] = false end end
 	end
-	-- drop snapshots older than 8 days (and items that vanished)
+	-- drop snapshots older than 3 days or exceeding HOURLY_MAX_SNAPS (and prune vanished items)
 	local drop = 0
-	while drop < #h.ts and h.ts[drop + 1] < ts - HOURLY_KEEP do drop = drop + 1 end
+	while drop < #h.ts and (h.ts[drop + 1] < ts - HOURLY_KEEP or (#h.ts - drop) > HOURLY_MAX_SNAPS) do drop = drop + 1 end
 	if drop > 0 then
 		for i = 1, #h.ts - drop do h.ts[i] = h.ts[i + drop] end
 		for i = #h.ts, #h.ts - drop + 1, -1 do h.ts[i] = nil end
-		for _, series in pairs(h.items) do
+		for id, series in pairs(h.items) do
 			local m = #series
-			for i = 1, m - drop do series[i] = series[i + drop] end
+			local hasAny = false
+			for i = 1, m - drop do
+				series[i] = series[i + drop]
+				if series[i] then hasAny = true end
+			end
 			for i = m, m - drop + 1, -1 do series[i] = nil end
+			if not hasAny then h.items[id] = nil end
 		end
 	end
 	return true
@@ -459,7 +519,7 @@ function E:BuildHistory(item, r, raw)
 	raw = raw or {}
 	local pts = {}
 	local days = self.days or {}
-	local h = r and r.h
+	local h = r and ((type(r.h) == "table" and r.h) or (NS.DecodeItemHistory and NS.DecodeItemHistory(r)))
 	if type(h) == "table" then
 		for i = 1, #days do
 			local pt = h[i]
@@ -578,7 +638,7 @@ function E:GetRangeSeries(item, rangeId)
 		if base and base.daily then
 			item.daily, item.hourly, item.nowT, item.nowPoint = base.daily, base.hourly, base.nowT, base.nowPoint
 		else
-			local raw = UmbralMarketData or {}
+			local raw = NS.GetMarketData() or {}
 			self:BuildHistory(item, raw.items and raw.items[item.id], raw)
 		end
 	end

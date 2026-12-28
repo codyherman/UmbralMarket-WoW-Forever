@@ -69,7 +69,7 @@ function UI:Create()
 
 	local title = f:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
 	title:SetPoint("LEFT", logo, "RIGHT", 9, 5)
-	title:SetText("|cfff3c95fUmbral|r |cfff3e9d7Market|r")
+	title:SetText("|cfff3c95fTradewind|r")
 
 	local subtitle = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
 	subtitle:SetPoint("TOPLEFT", title, "BOTTOMLEFT", 0, -1)
@@ -179,11 +179,11 @@ function UI:Create()
 
 	local hint = footer:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
 	hint:SetPoint("RIGHT", 0, 0)
-	hint:SetText("/um reset  |  Drag corner or column dividers to resize")
+	hint:SetText("/tradewind or /um reset  |  Drag corner or column dividers to resize")
 
 	-- BetterBags title band: "Umbral Market" goes inside the gold band; subtitle, tabs and freshness
 	-- sit in a row below the band (top at -34), and the content starts under that row.
-	if T.SetChromeTitle and T.SetChromeTitle(f, "Umbral Market") then
+	if T.SetChromeTitle and T.SetChromeTitle(f, "Tradewind") then
 		logo:Hide()
 		title:Hide()
 		subtitle:ClearAllPoints()
@@ -294,11 +294,13 @@ end
 
 function UI:UpdateHeaderMeta()
 	local meta = NS.Engine.meta or {}
-	local label = meta.label or "Roleplay PvP"
-	local faction = (meta.faction or "alliance"):gsub("^%l", string.upper)
-	local house = meta.house or 123
+	local sel = NS.GetSelectedHouse and NS.GetSelectedHouse() or nil
+	local region = (meta.region or (sel and sel.region) or "us"):upper()
+	local label = meta.label or (sel and sel.label) or "PvE"
+	local faction = (meta.faction or (sel and sel.faction) or "alliance"):gsub("^%l", string.upper)
+	local house = meta.house or (sel and sel.house) or 0
 	if self.subtitle then
-		self.subtitle:SetText(string.format("US %s · %s (House %d)", label, faction, house))
+		self.subtitle:SetText(string.format("%s %s · %s (House %d)", region, label, faction, house))
 	end
 	if self.fresh then
 		local ts = meta.scanned or meta.ts or meta.generatedAt or 0

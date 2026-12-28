@@ -665,11 +665,11 @@ function OV:Create(parent)
 	slider:SetPoint("BOTTOMRIGHT", -2, 18)
 	slider:SetMinMaxValues(0, 0)
 	slider:SetValueStep(1)
-	slider:SetValue(0)
 	slider:SetScript("OnValueChanged", function(_, value)
 		self.scrollOffset = floor(value + 0.5)
 		self:RenderVisibleRows()
 	end)
+	slider:SetValue(0)
 	self.slider = slider
 	self.scrollOffset = 0
 
@@ -1852,7 +1852,28 @@ end
 
 function OV:RefreshRows()
 	local E = NS.Engine
-	if not E.ready then return end
+	if not E.ready then
+		-- No snapshot for the selected house: clear rows and the detail pane left from the previous house
+		self.filtered = {}
+		self.selectedItem = nil
+		for _, row in ipairs(self.rows or {}) do if row then row.data = nil; row:Hide() end end
+		if self.countLbl then self.countLbl:SetText("0 items") end
+		if self.emptyLbl then
+			self.emptyLbl:SetText("No price data for the selected auction house yet.")
+			self.emptyLbl:Show()
+		end
+		if self.slider then
+			self.scrollOffset = 0
+			self.slider:SetMinMaxValues(0, 0)
+			self.slider:SetValue(0)
+		end
+		if self.UpdateDetail then self:UpdateDetail() end
+		return
+	end
+	-- Re-point the selection at this house's own item record (prices differ per house)
+	if self.selectedItem and self.selectedItem.id then
+		self.selectedItem = (E.byId and E.byId[self.selectedItem.id]) or nil
+	end
 	self:UpdateHeaderLabels()
 
 	local src
@@ -1930,6 +1951,7 @@ function OV:UpdateScrollRange()
 end
 
 function OV:RenderVisibleRows()
+	if not self.rows then return end -- slider may fire OnValueChanged during Create, before the row pool exists
 	local vis = self.visibleCount or VISIBLE_ROWS
 	local off = self.scrollOffset or 0
 	local isCD = (NS.db.subView == "cooldowns")

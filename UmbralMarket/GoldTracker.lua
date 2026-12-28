@@ -47,6 +47,29 @@ local function Now(override)
 	return (time and time()) or 0
 end
 
+local function CharacterRealmFactionKey()
+	local realm, faction
+	if type(GetRealmName) == "function" then
+		local ok, r = pcall(GetRealmName)
+		if ok and type(r) == "string" and r ~= "" then realm = r end
+	end
+	if type(UnitFactionGroup) == "function" then
+		local ok, f = pcall(UnitFactionGroup, "player")
+		if ok and type(f) == "string" and f ~= "" then faction = f end
+	end
+	if realm and faction then return realm .. "::" .. faction end
+	if realm then return realm .. "::Unknown" end
+	if faction then return "Unknown::" .. faction end
+	return "__default__"
+end
+
+local function HasGoldData(tbl)
+	if type(tbl) ~= "table" then return false end
+	return (type(tbl.charGold) == "table" and next(tbl.charGold) ~= nil)
+		or (type(tbl.goldLog) == "table" and next(tbl.goldLog) ~= nil)
+		or (type(tbl.activity) == "table" and #tbl.activity > 0)
+end
+
 local function EnsureNativeDB()
 	local db = NS.db
 	if type(db) ~= "table" then
@@ -54,12 +77,27 @@ local function EnsureNativeDB()
 		db = UmbralMarketDB
 		NS.db = db
 	end
-	if type(db.goldTracker) ~= "table" then db.goldTracker = {} end
-	local gt = db.goldTracker
+	local rfKey = CharacterRealmFactionKey()
+	if type(db.goldTrackerByRealm) ~= "table" then db.goldTrackerByRealm = {} end
+	-- One-time migration of legacy un-scoped db.goldTracker into the current character's realm/faction bucket
+	if type(db.goldTracker) == "table" and not db.goldTracker.realmFactionKey then
+		if HasGoldData(db.goldTracker) and not db.goldTrackerByRealm[rfKey] then
+			db.goldTracker.realmFactionKey = rfKey
+			db.goldTrackerByRealm[rfKey] = db.goldTracker
+		end
+	end
+	local gt = db.goldTrackerByRealm[rfKey]
+	if type(gt) ~= "table" then
+		gt = { realmFactionKey = rfKey, charGold = {}, charClass = {}, goldLog = {}, activity = {} }
+		db.goldTrackerByRealm[rfKey] = gt
+	end
+	gt.realmFactionKey = rfKey
 	if type(gt.charGold) ~= "table" then gt.charGold = {} end
 	if type(gt.charClass) ~= "table" then gt.charClass = {} end
 	if type(gt.goldLog) ~= "table" then gt.goldLog = {} end
 	if type(gt.activity) ~= "table" then gt.activity = {} end
+	-- Keep db.goldTracker pointed at the character's realm/faction bucket for backward compatibility
+	db.goldTracker = gt
 	return gt
 end
 
@@ -227,70 +265,51 @@ end
 -- Collect realm names that actually appear in TSM keys, with the faction used alongside them.
 local function CollectTSMRealms(tsm)
 	local realms = {} -- [realm] = faction or false
+	local factions = {} -- [realm] = { [faction] = true }
+	local function note(realm, faction)
+		if not realm then return end
+		if realms[realm] == nil then realms[realm] = false end
+		if type(faction) == "string" and faction ~= "" then
+			realms[realm] = realms[realm] or faction
+			factions[realm] = factions[realm] or {}
+			factions[realm][faction] = true
+		end
+	end
 	for k in pairs(tsm) do
 		if type(k) == "string" then
 			local r = k:match("^r@([^@]+)@internalData@")
-			if r then realms[r] = realms[r] or false end
+			if r then note(r, nil) end
 			local _, f, r2 = k:match("^s@([^@]+) %- ([^@]+) %- ([^@]+)@internalData@")
-			if r2 then realms[r2] = f or realms[r2] or false end
+			if r2 then note(r2, f) end
 			local f3, r3 = k:match("^f@([^@]+) %- ([^@]+)@internalData@")
-			if r3 then realms[r3] = f3 or realms[r3] or false end
+			if r3 then note(r3, f3) end
 		end
 	end
-	return realms
+	return realms, factions
+end
+
+local function SoleFaction(factions, realm)
+	local set = realm and factions and factions[realm]
+	if type(set) ~= "table" then return nil end
+	local only, n = nil, 0
+	for f in pairs(set) do
+		only = f
+		n = n + 1
+	end
+	if n == 1 then return only end
+	return nil
 end
 
 local function DetectRealmAndFaction(tsm)
+	if NS.ResolveCharacterTSMRealm then
+		local realm, faction = NS.ResolveCharacterTSMRealm(tsm)
+		return realm or "Unknown", faction or "Unknown"
+	end
 	local realm = (type(GetRealmName) == "function" and GetRealmName()) or nil
 	local faction = (type(UnitFactionGroup) == "function" and UnitFactionGroup("player")) or nil
 	if realm == "" then realm = nil end
 	if faction == "" then faction = nil end
-	if not realm and NS.Engine and NS.Engine.meta and NS.Engine.meta.label then
-		realm = NS.Engine.meta.label
-	end
-	if not faction and NS.Engine and NS.Engine.meta and NS.Engine.meta.faction then
-		local mf = NS.Engine.meta.faction
-		faction = mf:sub(1, 1):upper() .. mf:sub(2):lower()
-	end
-
-	if type(tsm) == "table" then
-		local realms = CollectTSMRealms(tsm)
-		local matched, matchedFaction
-		if realm and realms[realm] ~= nil then
-			matched, matchedFaction = realm, realms[realm]
-		else
-			-- normalized fallback: case-insensitive, ignores spaces / apostrophes / hyphens
-			local want = NormRealm(realm)
-			if want then
-				for r, f in pairs(realms) do
-					if NormRealm(r) == want then
-						matched, matchedFaction = r, f
-						break
-					end
-				end
-			end
-			if not matched and not realm then
-				-- no realm known at all: use the only TSM realm if there is exactly one
-				local only, n = nil, 0
-				for r in pairs(realms) do only = r; n = n + 1 end
-				if n == 1 then matched, matchedFaction = only, realms[only] end
-			end
-		end
-		if matched then
-			realm = matched
-			if not faction and matchedFaction then faction = matchedFaction end
-		end
-		-- faction spelling from TSM keys (case-insensitive match)
-		if faction then
-			for r, f in pairs(realms) do
-				if r == realm and type(f) == "string" then
-					if f ~= faction and f:lower() == faction:lower() then faction = f end
-					break
-				end
-			end
-		end
-	end
-	return realm or "Roleplay PvP", faction or "Alliance"
+	return realm or "Unknown", faction or "Unknown"
 end
 
 local function ComputeTSMSignature(tsm, realm, faction)
@@ -387,7 +406,7 @@ end
 -- ---------------------------------------------------------------------------
 -- Canonical player name (WoW Forever RP names are "First Surname").
 -- On WoW Forever, UnitName("player") returns the first name and the surname as a SECOND value,
--- so UnitName("player") alone is just "Charm" while TSM stores "Charm Trout".
+-- so UnitName("player") alone can be just the first name while TSM stores the full RP name.
 -- ---------------------------------------------------------------------------
 local function SurnameSeparator()
 	local c = Constants and Constants.CharacterNameSeparatorConsts
@@ -422,9 +441,11 @@ local function ClientFullName()
 		if n and n:find(" ") then return n end
 	end
 	if type(GetUnitName) == "function" then
-		local ok, n = pcall(GetUnitName, "player", false)
-		n = ok and StripRealm(n) or nil
-		if n and n:find(" ") then return n end
+		for _, showServer in ipairs({ true, false }) do
+			local ok, n = pcall(GetUnitName, "player", showServer)
+			n = ok and StripRealm(n) or nil
+			if n and n:find(" ") then return n end
+		end
 	end
 	return nil
 end
@@ -508,7 +529,7 @@ local function KnownCharacters(native)
 	return known
 end
 
--- Merge/delete a phantom short-name key ("Charm") into the canonical character ("Charm Trout").
+-- Merge/delete a phantom short-name key ("First") into the canonical character ("First Last").
 local function CleanPhantomName(native, raw, canon)
 	if type(native) ~= "table" or not raw or not canon or raw == canon then return end
 	if type(native.goldLog) == "table" and type(native.goldLog[raw]) == "table" then
@@ -807,10 +828,10 @@ function GT:EnsureLoaded()
 	end
 
 	-- 3b. Canonicalize short RP names for EVERY character, not only the logged-in one.
-	-- WoW Forever UnitName("player") can be just "Charm", so native snapshots may be stored
-	-- under the short name while TSM stores "Charm Trout". If the player is currently on an
+	-- WoW Forever UnitName("player") can be just the first name, so native snapshots may be stored
+	-- under the short name while TSM stores the full RP name. If the player is currently on an
 	-- alt, the logged-in cleanup never sees that phantom, and All Characters would treat
-	-- "Charm" as a separate character. Merge a short key into the full name when the match
+	-- the short name as a separate character. Merge a short key into the full name when the match
 	-- is unique, or when balances identify one candidate.
 	do
 		local names = {}

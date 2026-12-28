@@ -231,7 +231,15 @@ end
 
 function BB:Redraw()
 	local E = NS.Engine
-	if not E.ready or not self.plot then return end
+	if not self.plot then return end
+	if not E.ready then
+		-- No snapshot for the selected house: clear bubbles, gridlines, and axis labels left from the previous house
+		for _, gl in ipairs(self.gridLines or {}) do gl:Hide() end
+		for _, al in ipairs(self.axisLabels or {}) do al:Hide() end
+		for _, b in ipairs(self.bubbles or {}) do b.item = nil; b:Hide() end
+		if self.countTxt then self.countTxt:SetText("0 markets plotted") end
+		return
+	end
 	local pw = self.plot:GetWidth()
 	local ph = self.plot:GetHeight()
 	if not pw or pw < 80 or not ph or ph < 80 then return end

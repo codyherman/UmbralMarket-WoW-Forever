@@ -224,7 +224,7 @@ function CT:GetAllRows()
 	local E = NS.Engine
 	local out = {}
 	local rawById = {}
-	local raw = UmbralMarketData
+	local raw = NS.GetMarketData()
 	if raw and type(raw.recipes) == "table" then
 		for _, rec in ipairs(raw.recipes) do rawById[rec.id] = rec end
 	end
@@ -411,7 +411,7 @@ function CT:Create(parent)
 		if not GameTooltip then return end
 		GameTooltip:SetOwner(self, "ANCHOR_TOP")
 		GameTooltip:SetText("Craft Queue", 0.95, 0.79, 0.37)
-		GameTooltip:AddLine("Show or hide the Craft Queue panel on the right side of UmbralMarket.", 0.8, 0.75, 0.65, true)
+		GameTooltip:AddLine("Show or hide the Craft Queue panel on the right side of Tradewind.", 0.8, 0.75, 0.65, true)
 		GameTooltip:Show()
 	end)
 	qToggle:SetScript("OnLeave", function() if GameTooltip then GameTooltip:Hide() end; CT:UpdateQueueToggle() end)
@@ -1084,7 +1084,6 @@ function CT:Create(parent)
 	-- pixel-based list: arrow buttons move one row (was 1px, which felt stuck)
 	slider:SetValueStep(ARROW_STEP)
 	if slider.SetObeyStepOnDrag then slider:SetObeyStepOnDrag(false) end
-	slider:SetValue(0)
 	slider:SetScript("OnValueChanged", function(_, value)
 		local v = floor((value or 0) + 0.5)
 		if v ~= CT.scrollOffset then
@@ -1092,6 +1091,7 @@ function CT:Create(parent)
 			CT:RenderVisibleRows()
 		end
 	end)
+	slider:SetValue(0)
 	self.slider = slider
 	self.scrollOffset = 0
 
@@ -1514,7 +1514,27 @@ function CT:Refresh(keepScroll)
 	if not self.frame then return end
 	self:LayoutMats()
 	local E = NS.Engine
-	if not E.ready then return end
+	if not E.ready then
+		-- No snapshot for the selected house: clear recipe rows, section headers, counts, and detail
+		self.display = {}
+		self.selected = nil
+		self.cdCount, self.craftCount = 0, 0
+		for _, row in ipairs(self.rows or {}) do if row then row.data = nil; row:Hide() end end
+		for _, hdr in ipairs(self.headers or {}) do if hdr then hdr:Hide() end end
+		if self.countLbl then self.countLbl:SetText("0 recipes") end
+		if self.emptyLbl then
+			self.emptyLbl:SetText("No price data for the selected auction house yet.")
+			self.emptyLbl:Show()
+		end
+		if self.summary then self.summary:SetText("") end
+		if self.slider then
+			self.scrollOffset = 0
+			self.slider:SetMinMaxValues(0, 0)
+			self.slider:SetValue(0)
+		end
+		if self.UpdateDetail then pcall(self.UpdateDetail, self) end
+		return
+	end
 	-- v1.0.3: pick up learned recipes whenever the tab refreshes (cheap; only re-renders on change)
 	if NS.ScanAllKnown and not self.knownScanning then
 		self.knownScanning = true
@@ -1626,7 +1646,7 @@ function CT:Refresh(keepScroll)
 		if knownMode and showKnown and prof ~= "all" and NS.ProfHasKnownRecipes and not NS.ProfHasKnownRecipes(prof)
 			and not (NS.PlayerHasProfession and NS.PlayerHasProfession(prof) == false) then
 			-- v1.0.4: this profession has not been scanned on this character yet
-			self.emptyLbl:SetText("Open your " .. prof .. " window once so UmbralMarket can scan your known recipes.")
+			self.emptyLbl:SetText("Open your " .. prof .. " window once so Tradewind can scan your known recipes.")
 		elseif knownMode and showKnown and prof == "all" and NS.ProfHasKnownRecipes and (function()
 				for _, p in ipairs(self.profOrder or {}) do
 					if not NS.ProfHasKnownRecipes(p) and not (NS.PlayerHasProfession and NS.PlayerHasProfession(p) == false) then return true end
@@ -1636,7 +1656,7 @@ function CT:Refresh(keepScroll)
 				for _, p in ipairs(self.profOrder or {}) do if NS.ProfHasKnownRecipes(p) then return true end end
 				return false
 			end)() then
-			self.emptyLbl:SetText("Open a profession window once so UmbralMarket can scan your known recipes.")
+			self.emptyLbl:SetText("Open a profession window once so Tradewind can scan your known recipes.")
 		elseif knownMode and NS.HasAnyScannedProf and not NS.HasAnyScannedProf() then
 			self.emptyLbl:SetText("Open a profession window once to detect Known recipes.")
 		elseif knownMode then
@@ -2346,8 +2366,13 @@ CT.RECIPE_SOURCES = RECIPE_SOURCES
 
 local RECIPE_PREFIXES = { "Recipe: ", "Pattern: ", "Plans: ", "Formula: ", "Schematic: ", "Manual: ", "Blueprint: " }
 local recipeItemByName
+function CT:InvalidateCache()
+	recipeItemByName = nil
+	self.selected = nil
+end
+
 local function FindRecipeItem(row)
-	local raw = UmbralMarketData
+	local raw = NS.GetMarketData()
 	if not raw or type(raw.items) ~= "table" or not row or not row.name then return nil end
 	if not recipeItemByName then
 		recipeItemByName = {}
@@ -2553,7 +2578,7 @@ function CT:UpdateSourcePanel()
 		local rit = FindRecipeItem(it)
 		if rit then
 			local price = rit.mkt or rit.minp
-			if NS.GetPreferredPrice and NS.IsDefaultPriceSources and not NS.IsDefaultPriceSources() then
+			if NS.GetPreferredPrice and ((NS.UsesCustomOrStalePriceSource and NS.UsesCustomOrStalePriceSource()) or (NS.IsDefaultPriceSources and not NS.IsDefaultPriceSources())) then
 				local ok, p = pcall(NS.GetPreferredPrice, rit.id, rit.mkt)
 				price = (ok and type(p) == "number" and p > 0) and p or nil
 			end
@@ -2622,7 +2647,7 @@ function CT:UpdateToonButton()
 	local b = self.toonBtn
 	if not b then return end
 	b.text:SetText(self:GetToonButtonLabel())
-	-- sizes to fit multi-word RP names ("Toons: Charm Trout  v") without clipping
+	-- sizes to fit multi-word RP names ("Toons: Character Name  v") without clipping
 	local w = max(96, (b.text:GetStringWidth() or 70) + 22)
 	b:SetWidth(min(w, 280))
 	b:SetActive(self.toonMenu and self.toonMenu:IsShown() or false)
@@ -2873,7 +2898,7 @@ function CT:CreateToonButton()
 		GameTooltip:SetOwner(self, "ANCHOR_TOP")
 		GameTooltip:SetText("Toons", 0.953, 0.788, 0.373)
 		GameTooltip:AddLine("Choose which of your characters' known recipes count in Known / Not Known.", 0.92, 0.89, 0.82, true)
-		GameTooltip:AddLine("Each alt is added the first time you log into it with UmbralMarket.", 0.6, 0.55, 0.45, true)
+		GameTooltip:AddLine("Each alt is added the first time you log into it with Tradewind.", 0.6, 0.55, 0.45, true)
 		GameTooltip:Show()
 	end)
 	b:SetScript("OnLeave", function(self)
@@ -2990,7 +3015,7 @@ function CT:ApplyVendorNet(rows, on)
 	local hasLive = NS.GetLivePrice and (NS.UmbralScan and NS.UmbralScan:GetLastScan() or 0) > 0
 	-- v1.1.0: Price Sources priority. With the default order this is exactly the old live/snapshot logic.
 	local pref = NS.GetPreferredPrice
-	local custom = pref ~= nil and NS.IsDefaultPriceSources ~= nil and not NS.IsDefaultPriceSources()
+	local custom = pref ~= nil and ((NS.UsesCustomOrStalePriceSource ~= nil and NS.UsesCustomOrStalePriceSource()) or (NS.IsDefaultPriceSources ~= nil and not NS.IsDefaultPriceSources()))
 	local function PrefAH(id, base)
 		if not pref or not id then return nil end
 		local ok, p = pcall(pref, id, base)

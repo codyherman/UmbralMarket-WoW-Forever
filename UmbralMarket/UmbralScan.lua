@@ -35,10 +35,30 @@ local function Setting(key)
 	return true
 end
 
+local function ActiveHouseKey()
+	if NS.GetSelectedHouseKey then return NS.GetSelectedHouseKey() end
+	return "us:E:alliance"
+end
+
 local function SnapshotTimestamp()
-	local meta = (NS.Engine and NS.Engine.meta) or (UmbralMarketData and UmbralMarketData.meta)
+	local raw = NS.GetMarketData()
+	local meta = (NS.Engine and NS.Engine.meta) or (type(raw) == "table" and raw.meta)
 	if type(meta) ~= "table" then return 0 end
 	return tonumber(meta.ts or meta.scanned or meta.generatedAt) or 0
+end
+
+local function ReadLiveScan(db)
+	if type(db) ~= "table" then return nil end
+	local key = ActiveHouseKey()
+	if type(db.liveScanByHouse) == "table" and type(db.liveScanByHouse[key]) == "table" then
+		return db.liveScanByHouse[key]
+	end
+	local ls = db.liveScan
+	if type(ls) == "table" then
+		local lsKey = ls.houseKey or (NS.DEFAULT_HOUSE_KEY or "us:E:alliance")
+		if lsKey == key then return ls end
+	end
+	return nil
 end
 
 local function EnsureLiveDB()
@@ -47,23 +67,36 @@ local function EnsureLiveDB()
 		db = {}
 		NS.db = db
 	end
-	if type(db.liveScan) ~= "table" then
-		db.liveScan = { ts = 0, prices = {}, qty = {} }
+	local key = ActiveHouseKey()
+	if type(db.liveScanByHouse) ~= "table" then db.liveScanByHouse = {} end
+	if type(db.liveScan) == "table" and (tonumber(db.liveScan.ts) or 0) > 0 then
+		local legacyKey = db.liveScan.houseKey or (NS.DEFAULT_HOUSE_KEY or "us:E:alliance")
+		if not db.liveScanByHouse[legacyKey] then
+			db.liveScanByHouse[legacyKey] = db.liveScan
+			db.liveScanByHouse[legacyKey].houseKey = legacyKey
+		end
 	end
-	if type(db.liveScan.prices) ~= "table" then db.liveScan.prices = {} end
-	if type(db.liveScan.qty) ~= "table" then db.liveScan.qty = {} end
-	return db.liveScan
+	local ls = db.liveScanByHouse[key]
+	if type(ls) ~= "table" then
+		ls = { ts = 0, prices = {}, qty = {}, houseKey = key }
+		db.liveScanByHouse[key] = ls
+	end
+	ls.houseKey = key
+	if type(ls.prices) ~= "table" then ls.prices = {} end
+	if type(ls.qty) ~= "table" then ls.qty = {} end
+	db.liveScan = ls
+	return ls
 end
 
 function US:GetLastScan()
 	local db = rawget(_G, "UmbralMarketDB") or NS.db
-	local ls = type(db) == "table" and db.liveScan
+	local ls = ReadLiveScan(db)
 	return (type(ls) == "table" and tonumber(ls.ts)) or 0
 end
 
 function US:GetItemCount()
 	local db = rawget(_G, "UmbralMarketDB") or NS.db
-	local ls = type(db) == "table" and db.liveScan
+	local ls = ReadLiveScan(db)
 	if type(ls) ~= "table" or type(ls.prices) ~= "table" then return 0 end
 	local n = 0
 	for _ in pairs(ls.prices) do n = n + 1 end
@@ -113,7 +146,7 @@ function NS.GetLivePrice(itemID)
 	itemID = tonumber(itemID)
 	if not itemID then return nil end
 	local db = rawget(_G, "UmbralMarketDB") or NS.db
-	local ls = type(db) == "table" and db.liveScan
+	local ls = ReadLiveScan(db)
 	if type(ls) ~= "table" or type(ls.prices) ~= "table" then return nil end
 	local ts = tonumber(ls.ts) or 0
 	if ts <= 0 then return nil end
@@ -136,9 +169,56 @@ function US:FormatLiveAge(ageSec)
 end
 
 -- ---------------------------------------------------------------------------
+-- Neutral Blackwater Auction House guard
+-- Booty Bay, Gadgetzan, and Everlook use the shared neutral AH (25% deposit rate);
+-- never store neutral AH prices under a faction auction house.
+-- ---------------------------------------------------------------------------
+local NEUTRAL_AH_ZONES = {
+	["booty bay"] = true,
+	["gadgetzan"] = true,
+	["everlook"] = true,
+}
+
+function US:IsNeutralAuctionHouse()
+	if type(GetAuctionHouseDepositRate) == "function" then
+		local ok, rate = pcall(GetAuctionHouseDepositRate)
+		if ok and type(rate) == "number" and rate >= 20 then
+			return true
+		end
+	end
+	for _, fn in ipairs({ GetSubZoneText, GetMinimapZoneText, GetZoneText }) do
+		if type(fn) == "function" then
+			local ok, z = pcall(fn)
+			if ok and type(z) == "string" and NEUTRAL_AH_ZONES[z:lower():gsub("^%s+", ""):gsub("%s+$", "")] then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+local function ShouldPreserveExistingFullScan(ls, nowTs, isPartial, newCount)
+	if not isPartial then return false end
+	if type(ls) ~= "table" or ls.partial == true then return false end
+	local prevTs = tonumber(ls.ts) or 0
+	if prevTs <= 0 then return false end
+	local age = max(0, (nowTs or Now()) - prevTs)
+	if age > US.MAX_AGE_SEC then return false end
+	local prevCount = 0
+	if type(ls.prices) == "table" then
+		for _ in pairs(ls.prices) do prevCount = prevCount + 1 end
+	end
+	return prevCount > newCount
+end
+
+-- ---------------------------------------------------------------------------
 -- Storage: modern C_AuctionHouse browse results & Classic auction rows
 -- ---------------------------------------------------------------------------
-function US:StoreBrowseResults(results, nowTs)
+function US:StoreBrowseResults(results, nowTs, isPartial)
+	if self:IsNeutralAuctionHouse() then
+		if NS.Print then NS.Print("Neutral Blackwater AH scan skipped (not stored as faction house prices).") end
+		return 0
+	end
 	if type(results) ~= "table" or #results == 0 then return 0 end
 	local prices, qty, keys = {}, {}, {}
 	local count = 0
@@ -164,8 +244,17 @@ function US:StoreBrowseResults(results, nowTs)
 		end
 	end
 	if count == 0 then return 0 end
+	local ts = nowTs or Now()
 	local ls = EnsureLiveDB()
-	ls.ts = nowTs or Now()
+	if ShouldPreserveExistingFullScan(ls, ts, isPartial, count) then
+		-- Merge partial updates into the recent full scan without wiping untouched items
+		for id, p in pairs(prices) do ls.prices[id] = p end
+		for id, q in pairs(qty) do ls.qty[id] = q end
+		for id, k in pairs(keys) do self.keysByItem[id] = k end
+		return count
+	end
+	ls.ts = ts
+	ls.partial = isPartial and true or false
 	ls.prices = prices
 	ls.qty = qty
 	self.keysByItem = keys
@@ -173,12 +262,23 @@ function US:StoreBrowseResults(results, nowTs)
 end
 
 -- Classic fallback storage from a list of { itemID, unitBuyout, count } entries
-function US:CommitAggregated(prices, qty, nowTs)
+function US:CommitAggregated(prices, qty, nowTs, isPartial)
+	if self:IsNeutralAuctionHouse() then
+		if NS.Print then NS.Print("Neutral Blackwater AH scan skipped (not stored as faction house prices).") end
+		return 0
+	end
 	local count = 0
 	for _ in pairs(prices) do count = count + 1 end
 	if count == 0 then return 0 end
+	local ts = nowTs or Now()
 	local ls = EnsureLiveDB()
-	ls.ts = nowTs or Now()
+	if ShouldPreserveExistingFullScan(ls, ts, isPartial, count) then
+		for id, p in pairs(prices) do ls.prices[id] = p end
+		for id, q in pairs(qty) do ls.qty[id] = q end
+		return count
+	end
+	ls.ts = ts
+	ls.partial = isPartial and true or false
 	ls.prices = prices
 	ls.qty = qty
 	return count
@@ -201,7 +301,7 @@ function US:UpdateButton()
 			b:SetText("Scanning...")
 		end
 	else
-		b:SetText("UmbralScan")
+		b:SetText("Tradewind Scan")
 	end
 end
 
@@ -224,7 +324,7 @@ local function UnregisterScanEvents()
 end
 
 function US:FinishCommit(prices, qty, keys, partial)
-	local count = self:CommitAggregated(prices, qty, Now())
+	local count = self:CommitAggregated(prices, qty, Now(), partial)
 	if keys then self.keysByItem = keys end
 	local elapsed = max(0, Clock() - (self.startTime or Clock()))
 	self.running = false
@@ -235,7 +335,7 @@ function US:FinishCommit(prices, qty, keys, partial)
 	UnregisterScanEvents()
 	self:UpdateButton()
 	if NS.Print then
-		NS.Print(string.format("UmbralScan %s: %d items priced in %.1fs.",
+		NS.Print(string.format("Tradewind Scan %s: %d items priced in %.1fs.",
 			partial and "stopped early" or "complete", count, elapsed))
 	end
 	self:NotifyUpdated(count, partial)
@@ -250,12 +350,12 @@ function US:BeginChunkedBrowseStore(results, partial)
 		if driver then driver:SetScript("OnUpdate", nil) end
 		UnregisterScanEvents()
 		self:UpdateButton()
-		if NS.Print then NS.Print("UmbralScan: no auction results returned.") end
+		if NS.Print then NS.Print("Tradewind Scan: no auction results returned.") end
 		return 0
 	end
 	-- Small result sets (or headless tests without OnUpdate) store immediately
 	if #results <= self.CHUNK_SIZE or not driver then
-		local count = self:StoreBrowseResults(results, Now())
+		local count = self:StoreBrowseResults(results, Now(), partial)
 		local elapsed = max(0, Clock() - (self.startTime or Clock()))
 		self.running = false
 		self.processing = false
@@ -264,7 +364,7 @@ function US:BeginChunkedBrowseStore(results, partial)
 		UnregisterScanEvents()
 		self:UpdateButton()
 		if NS.Print then
-			NS.Print(string.format("UmbralScan %s: %d items priced in %.1fs.",
+			NS.Print(string.format("Tradewind Scan %s: %d items priced in %.1fs.",
 				partial and "stopped early" or "complete", count, elapsed))
 		end
 		self:NotifyUpdated(count, partial)
@@ -427,7 +527,7 @@ end
 function US:Start()
 	local ah = rawget(_G, "AuctionHouseFrame") or rawget(_G, "AuctionFrame")
 	if not self.ahOpen and not (ah and ah.IsShown and ah:IsShown()) then
-		if NS.Print then NS.Print("Open the Auction House first to run UmbralScan.") end
+		if NS.Print then NS.Print("Open the Auction House first to run Tradewind Scan.") end
 		return false
 	end
 	if self.running then
@@ -438,7 +538,7 @@ function US:Start()
 	-- Primary path: WoW Forever 1.60.1 C_AuctionHouse browse scan
 	if C_AuctionHouse and type(C_AuctionHouse.SendBrowseQuery) == "function" then
 		if type(C_AuctionHouse.IsThrottledMessageSystemReady) == "function" and not C_AuctionHouse.IsThrottledMessageSystemReady() then
-			if NS.Print then NS.Print("Auction House is busy — try UmbralScan again in a moment.") end
+			if NS.Print then NS.Print("Auction House is busy — try Tradewind Scan again in a moment.") end
 			return false
 		end
 		self.running = true
@@ -452,7 +552,7 @@ function US:Start()
 			for _, ev in ipairs(RETAIL_EVENTS) do pcall(driver.RegisterEvent, driver, ev) end
 			driver:SetScript("OnUpdate", function()
 				if US.running and not US.processing and (Clock() - (US.lastProgress or 0)) > US.STALL_TIMEOUT then
-					if NS.Print then NS.Print("UmbralScan: no response for " .. US.STALL_TIMEOUT .. "s, saving partial scan.") end
+					if NS.Print then NS.Print("Tradewind Scan: no response for " .. US.STALL_TIMEOUT .. "s, saving partial scan.") end
 					US:Stop(true)
 				end
 			end)
@@ -470,7 +570,7 @@ function US:Start()
 			sorts = sorts,
 		})
 		if not ok then
-			if NS.Print then NS.Print("UmbralScan failed: " .. tostring(err)) end
+			if NS.Print then NS.Print("Tradewind Scan failed: " .. tostring(err)) end
 			self.running = false
 			self.mode = nil
 			UnregisterScanEvents()
@@ -479,7 +579,7 @@ function US:Start()
 			return false
 		end
 		self:UpdateButton()
-		if NS.Print then NS.Print("UmbralScan started — scanning Auction House...") end
+		if NS.Print then NS.Print("Tradewind Scan started — scanning Auction House...") end
 		return true
 	end
 
@@ -491,11 +591,11 @@ function US:Start()
 			if ok then canQuery, canQueryAll = cq, cqa end
 		end
 		if not canQueryAll then
-			if NS.Print then NS.Print("UmbralScan: fast getAll scan is on cooldown (15 min). Try again shortly.") end
+			if NS.Print then NS.Print("Tradewind Scan: fast getAll scan is on cooldown (15 min). Try again shortly.") end
 			return false
 		end
 		if not canQuery then
-			if NS.Print then NS.Print("UmbralScan: Auction House is busy, try again in a moment.") end
+			if NS.Print then NS.Print("Tradewind Scan: Auction House is busy, try again in a moment.") end
 			return false
 		end
 		self.running = true
@@ -506,7 +606,7 @@ function US:Start()
 		if driver then pcall(driver.RegisterEvent, driver, "AUCTION_ITEM_LIST_UPDATE") end
 		local ok, err = pcall(QueryAuctionItems, "", nil, nil, 0, nil, nil, true)
 		if not ok then
-			if NS.Print then NS.Print("UmbralScan failed: " .. tostring(err)) end
+			if NS.Print then NS.Print("Tradewind Scan failed: " .. tostring(err)) end
 			self.running = false
 			self.mode = nil
 			UnregisterScanEvents()
@@ -514,11 +614,11 @@ function US:Start()
 			return false
 		end
 		self:UpdateButton()
-		if NS.Print then NS.Print("UmbralScan started (getAll fast scan)...") end
+		if NS.Print then NS.Print("Tradewind Scan started (getAll fast scan)...") end
 		return true
 	end
 
-	if NS.Print then NS.Print("UmbralScan: no supported Auction House API on this client.") end
+	if NS.Print then NS.Print("Tradewind Scan: no supported Auction House API on this client.") end
 	return false
 end
 
@@ -615,7 +715,7 @@ function US:CreateButton()
 	local fs = b:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
 	fs:SetPoint("CENTER", 0, 0)
 	fs:SetTextColor(0.95, 0.79, 0.37)
-	fs:SetText("UmbralScan")
+	fs:SetText("Tradewind Scan")
 	b.text = fs
 	function b:SetText(txt) if self.text then self.text:SetText(txt) end end
 	function b:GetText() return self.text and self.text:GetText() or "" end
@@ -631,7 +731,7 @@ function US:CreateButton()
 		if self.SetBackdropColor then self:SetBackdropColor(0.22, 0.17, 0.11, 0.98) end
 		if GameTooltip then
 			GameTooltip:SetOwner(self, "ANCHOR_TOP")
-			GameTooltip:SetText("UmbralScan", 0.95, 0.79, 0.37)
+			GameTooltip:SetText("Tradewind Scan", 0.95, 0.79, 0.37)
 			local last = US:GetLastScan()
 			if last > 0 then
 				GameTooltip:AddLine("Last scan: " .. US:FormatLiveAge(max(0, Now() - last)), 0.31, 0.82, 0.55)
@@ -639,7 +739,7 @@ function US:CreateButton()
 			else
 				GameTooltip:AddLine("No live scan yet.", 0.75, 0.70, 0.60)
 			end
-			GameTooltip:AddLine("Scans live AH buyouts and overlays fresh prices onto UmbralMarket tooltips, Crafts, and Craft Queue.", 0.65, 0.60, 0.50, true)
+			GameTooltip:AddLine("Scans live AH buyouts and overlays fresh prices onto Tradewind tooltips, Crafts, and Craft Queue.", 0.65, 0.60, 0.50, true)
 			if US.running then
 				GameTooltip:AddLine("Click to stop early and save scanned items.", 1, 0.82, 0)
 			end

@@ -1,7 +1,7 @@
 -- Core namespace, Umbral Market bronze-and-gold palette, formatters, SavedVariables, and slash commands.
 local ADDON_NAME, NS = ...
 NS.name = ADDON_NAME
-NS.version = "1.1.4"
+NS.version = "1.2.0"
 
 local floor, abs, max, min = math.floor, math.abs, math.max, math.min
 
@@ -615,7 +615,10 @@ NS.SETTING_DEFAULTS = {
 NS.DEFAULT_SETTINGS = NS.SETTING_DEFAULTS
 
 local function SettingsTable()
-	if type(NS.db) ~= "table" then NS.db = {} end
+	if type(NS.db) ~= "table" then
+		if type(UmbralMarketDB) ~= "table" then UmbralMarketDB = {} end
+		NS.db = UmbralMarketDB
+	end
 	if type(NS.db.settings) ~= "table" then NS.db.settings = {} end
 	return NS.db.settings
 end
@@ -704,7 +707,7 @@ function NS.SetPriceSourceEnabled(key, on)
 	st.priceSourceEnabled[key] = on and true or false
 end
 
-NS.PRICE_SOURCE_LABELS = { live = "Live UmbralScan", umbral = "Umbral Market", tsm = "TSM", auctionator = "Auctionator" }
+NS.PRICE_SOURCE_LABELS = { live = "Live Scan", umbral = "Umbral Market", tsm = "TSM", auctionator = "Auctionator" }
 
 -- True when the source's addon API is available right now (live/umbral are always available).
 function NS.IsPriceSourceAvailable(key)
@@ -737,7 +740,7 @@ local function SourcePrice(key, itemId, fallbackUmbralPrice)
 		local E = NS.Engine
 		if not p and E then
 			local it = E.byId and E.byId[itemId]
-			p = it and Positive(it.mkt) or nil
+			p = it and Positive(it.snapMkt or it.mkt) or nil
 			if not p and E.raidCost and type(E.raidCost.prices) == "table" then
 				p = Positive(E.raidCost.prices[itemId])
 			end
@@ -761,11 +764,59 @@ local function SourcePrice(key, itemId, fallbackUmbralPrice)
 	return nil
 end
 
+-- Stale Umbral Market snapshot threshold (6 hours). Under the default price-source order,
+-- once the snapshot is older than this, try TSM then Auctionator before falling back to
+-- the stale Umbral Market snapshot so stale snapshots never block fresher addon scans.
+NS.UMBRAL_STALE_SEC = 6 * 3600
+local STALE_DEFAULT_ORDER = { "live", "tsm", "auctionator", "umbral" }
+
+-- Single accessor for the selected house's snapshot data. Every price consumer uses this
+-- instead of falling back to the UmbralMarketData global, so a snapshot written for a
+-- different house is never shown for the selected house. Returns nil when there is no
+-- usable snapshot (same as having no data at all).
+function NS.GetMarketData()
+	if NS.GetActiveMarketData then return NS.GetActiveMarketData() end
+	-- Realms.lua not loaded (partial test harness): legacy single-house global
+	return UmbralMarketData
+end
+
+function NS.IsUmbralSnapshotStale(nowSec)
+	local E = NS.Engine
+	local raw = NS.GetMarketData()
+	local meta = (E and E.meta) or (type(raw) == "table" and raw.meta)
+	if type(meta) ~= "table" then return false end
+	local ts = tonumber(meta.scanned or meta.ts or meta.generatedAt) or 0
+	if ts <= 0 then return false end
+	local now = tonumber(nowSec) or (type(time) == "function" and time()) or 0
+	if now <= 0 then return false end
+	return (now - ts) > (NS.UMBRAL_STALE_SEC or 21600)
+end
+
+-- True when callers should invoke GetPreferredPrice instead of taking the live+snapshot fast path
+-- (either the user customized price sources, or default order is active with a stale snapshot
+-- and TSM or Auctionator is available).
+function NS.UsesCustomOrStalePriceSource()
+	if not NS.IsDefaultPriceSources() then return true end
+	if NS.IsUmbralSnapshotStale() and (NS.IsPriceSourceAvailable("tsm") or NS.IsPriceSourceAvailable("auctionator")) then
+		return true
+	end
+	return false
+end
+
 -- Walks the user's price source priority, skipping disabled sources.
+-- With the default order and a stale Umbral snapshot (>6h), tries TSM then Auctionator
+-- before falling back to the stale Umbral price.
 -- Returns price, sourceKey, sourceMeta (or nil when no enabled source has a price).
 function NS.GetPreferredPrice(itemId, fallbackUmbralPrice)
 	itemId = tonumber(itemId)
 	if not itemId then return nil end
+	if NS.IsDefaultPriceSources() and NS.IsUmbralSnapshotStale() then
+		for _, key in ipairs(STALE_DEFAULT_ORDER) do
+			local p, meta = SourcePrice(key, itemId, fallbackUmbralPrice)
+			if p then return p, key, meta end
+		end
+		return nil
+	end
 	for _, key in ipairs(NS.GetPriceSourceOrder()) do
 		if NS.GetPriceSourceEnabled(key) then
 			local p, meta = SourcePrice(key, itemId, fallbackUmbralPrice)
@@ -844,7 +895,7 @@ end
 
 function NS.Print(msg)
 	if DEFAULT_CHAT_FRAME then
-		DEFAULT_CHAT_FRAME:AddMessage("|cfff3c95f[UmbralMarket]|r " .. tostring(msg))
+		DEFAULT_CHAT_FRAME:AddMessage("|cfff3c95f[Tradewind]|r " .. tostring(msg))
 	end
 end
 
@@ -865,6 +916,291 @@ end
 --   5. GetProfessions(): a profession the character does not have means its recipes are Not Known.
 -- A profession counts as scanned only when a real scan recorded at least one learned recipe.
 -- ---------------------------------------------------------------------------
+-- ---------------------------------------------------------------------------
+-- Shared character realm / ruleset / TSM realm resolver.
+-- WoW Forever's client often returns "" from GetRealmName() or an internal server
+-- name like "CAMWOWUS2Realm10RPPvP", while TSM stores realms by ruleset display
+-- name ("Roleplay PvP", "PvE", "PvP", "Roleplay") and full character name.
+-- Never consults the selected price house's snapshot.
+-- ---------------------------------------------------------------------------
+local function NormRealmKey(name)
+	if type(name) ~= "string" then return nil end
+	local n = name:lower():gsub("%s+", ""):gsub("'", ""):gsub("%-", "")
+	if n == "" then return nil end
+	return n
+end
+
+local function StripRealmSuffix(name)
+	if type(name) ~= "string" then return nil end
+	local n = name:match("^([^%-]+)") or name
+	n = n:gsub("^%s+", ""):gsub("%s+$", "")
+	if n == "" then return nil end
+	return n
+end
+
+function NS.GetRawCharacterRealm()
+	if type(GetRealmName) == "function" then
+		local ok, r = pcall(GetRealmName)
+		if ok and type(r) == "string" and r ~= "" then return r end
+	end
+	if type(GetNormalizedRealmName) == "function" then
+		local ok, r = pcall(GetNormalizedRealmName)
+		if ok and type(r) == "string" and r ~= "" then return r end
+	end
+	return nil
+end
+
+function NS.RulesetFromRealmName(rname)
+	if type(rname) ~= "string" or rname == "" then return nil end
+	local lo = rname:lower()
+	if lo:find("hardcore") then return "Hardcore" end
+	if lo:find("roleplay%s*pvp") or lo:find("rp%-?pvp") then return "RPPvP" end
+	if lo:find("roleplay") or lo:find("%(rp%)") or lo:match("^rp$") or lo:find("realm%d+rp$") or lo:find("[^a-z]rp$") then
+		return "RP"
+	end
+	if lo:find("pvp") then return "PvP" end
+	if lo:find("pve") or lo:find("normal") then return "Normal" end
+	return nil
+end
+
+function NS.DetectCharacterRuleset()
+	local R = Enum and Enum.GameRule
+	local active = C_GameRules and C_GameRules.IsGameRuleActive
+	if R and type(active) == "function"
+		and (R.HardcoreRuleset ~= nil or R.PvPRuleset ~= nil or R.RPRuleset ~= nil) then
+		local function On(rule)
+			if rule == nil then return false end
+			local ok, v = pcall(active, rule)
+			return ok and v and true or false
+		end
+		if On(R.HardcoreRuleset) then return "Hardcore" end
+		local pvp, rp = On(R.PvPRuleset), On(R.RPRuleset)
+		if pvp and rp then return "RPPvP" end
+		if pvp then return "PvP" end
+		if rp then return "RP" end
+		return "Normal"
+	end
+	local raw = NS.GetRawCharacterRealm()
+	if raw then return NS.RulesetFromRealmName(raw) end
+	return nil
+end
+
+local RULESET_TO_SET = { RPPvP = "E", RP = "D", PvP = "A", Normal = "B" }
+local RULESET_TO_DISPLAY = {
+	RPPvP = "Roleplay PvP",
+	RP = "Roleplay",
+	PvP = "PvP",
+	Normal = "PvE",
+	Hardcore = "Hardcore",
+}
+
+function NS.RulesetToSet(ruleset)
+	return ruleset and RULESET_TO_SET[ruleset] or nil
+end
+
+function NS.RulesetToDisplayName(ruleset)
+	return ruleset and RULESET_TO_DISPLAY[ruleset] or nil
+end
+
+-- Returns shortName, fullName, surname for the logged-in character.
+function NS.GetCharacterNames()
+	local shortName, surname, fullName
+	local nameFns = { UnitNameUnmodified, UnitName }
+	for i = 1, 2 do
+		local fn = nameFns[i]
+		if type(fn) == "function" then
+			local ok, f, s = pcall(fn, "player")
+			if ok then
+				if type(f) == "string" and f ~= "" and f ~= "Unknown" and not shortName then shortName = f end
+				if type(s) == "string" and s ~= "" and not surname then surname = s end
+			end
+		end
+	end
+	if shortName and surname then
+		local sep = (shortName:sub(-1) == "'" or surname:sub(1, 1) == "'") and "" or " "
+		fullName = StripRealmSuffix(shortName .. sep .. surname)
+	end
+	if not fullName and type(GetUnitName) == "function" then
+		for _, showServer in ipairs({ true, false }) do
+			local ok, n = pcall(GetUnitName, "player", showServer)
+			n = ok and StripRealmSuffix(n) or nil
+			if n and n:find(" ") then fullName = n; break end
+		end
+	end
+	if not fullName and type(UnitFullName) == "function" then
+		local ok, n = pcall(UnitFullName, "player")
+		n = ok and StripRealmSuffix(n) or nil
+		if n and n:find(" ") then fullName = n end
+	end
+	if not shortName and fullName then
+		shortName = fullName:match("^([^%s]+)") or fullName
+	end
+	if not surname and shortName and fullName and fullName:lower():sub(1, #shortName + 1) == shortName:lower() .. " " then
+		surname = fullName:sub(#shortName + 2)
+	end
+	return shortName, fullName, surname
+end
+
+-- Collect TSM realms, factions per realm, and s@ character entries.
+local function CollectTSMIndex(tsm)
+	local realms = {}      -- [realm] = firstFaction or false
+	local factions = {}    -- [realm] = { [faction] = true }
+	local chars = {}       -- list of { who, whoL, faction, realm }
+	local charSeen = {}
+	local function note(realm, faction)
+		if not realm then return end
+		if realms[realm] == nil then realms[realm] = false end
+		if type(faction) == "string" and faction ~= "" then
+			realms[realm] = realms[realm] or faction
+			factions[realm] = factions[realm] or {}
+			factions[realm][faction] = true
+		end
+	end
+	for k in pairs(tsm) do
+		if type(k) == "string" then
+			local r = k:match("^r@([^@]+)@internalData@")
+			if r then note(r, nil) end
+			local who, f, r2 = k:match("^s@([^@]+) %- ([^@]+) %- ([^@]+)@internalData@")
+			if r2 then
+				note(r2, f)
+				local ck = who:lower() .. "\0" .. (f or ""):lower() .. "\0" .. r2:lower()
+				if not charSeen[ck] then
+					charSeen[ck] = true
+					chars[#chars + 1] = { who = who, whoL = who:lower(), faction = f, realm = r2 }
+				end
+			end
+			local f3, r3 = k:match("^f@([^@]+) %- ([^@]+)@internalData@")
+			if r3 then note(r3, f3) end
+		end
+	end
+	return realms, factions, chars
+end
+
+local function SoleFactionForRealm(factions, realm)
+	local set = realm and factions and factions[realm]
+	if type(set) ~= "table" then return nil end
+	local only, n = nil, 0
+	for f in pairs(set) do only = f; n = n + 1 end
+	if n == 1 then return only end
+	return nil
+end
+
+local function UniqueCharMatchRealm(chars, faction, allowedRealms, matchFn)
+	local facL = type(faction) == "string" and faction ~= "" and faction:lower() or nil
+	local foundRealm, count = nil, 0
+	local seen = {}
+	for _, c in ipairs(chars) do
+		if (not allowedRealms or allowedRealms[c.realm])
+			and (not facL or (c.faction and c.faction:lower() == facL))
+			and matchFn(c.whoL) then
+			if not seen[c.realm] then
+				seen[c.realm] = true
+				foundRealm = c.realm
+				count = count + 1
+			end
+		end
+	end
+	if count == 1 then return foundRealm end
+	return nil
+end
+
+-- Resolve the logged-in character's realm & faction against TradeSkillMasterDB.
+-- Returns: realm (string or nil), faction (string or nil), matchedInTSM (boolean).
+function NS.ResolveCharacterTSMRealm(tsm)
+	local rawRealm = NS.GetRawCharacterRealm()
+	local faction
+	if type(UnitFactionGroup) == "function" then
+		local ok, f = pcall(UnitFactionGroup, "player")
+		if ok and type(f) == "string" and f ~= "" then faction = f end
+	end
+	local ruleset = NS.DetectCharacterRuleset()
+	local shortName, fullName = NS.GetCharacterNames()
+
+	if type(tsm) == "table" then
+		local realms, factions, chars = CollectTSMIndex(tsm)
+		local matched
+
+		-- 1. Exact raw realm match
+		if rawRealm and realms[rawRealm] ~= nil then
+			matched = rawRealm
+		end
+
+		-- 2. Normalized raw realm match
+		if not matched and rawRealm then
+			local want = NormRealmKey(rawRealm)
+			if want then
+				for r in pairs(realms) do
+					if NormRealmKey(r) == want then matched = r; break end
+				end
+			end
+		end
+
+		-- 3. Ruleset match (handles empty GetRealmName + C_GameRules, and internal names like CAMWOWUS2Realm10RPPvP)
+		if not matched and ruleset then
+			local cands, candSet = {}, {}
+			for r in pairs(realms) do
+				if NS.RulesetFromRealmName(r) == ruleset then
+					cands[#cands + 1] = r
+					candSet[r] = true
+				end
+			end
+			if #cands == 1 then
+				matched = cands[1]
+			elseif #cands > 1 then
+				-- Narrow by current character name in TSM s@ keys
+				if fullName then
+					local fl = fullName:lower()
+					matched = UniqueCharMatchRealm(chars, faction, candSet, function(w) return w == fl end)
+				end
+				if not matched and shortName then
+					local sl = shortName:lower()
+					matched = UniqueCharMatchRealm(chars, faction, candSet, function(w)
+						return w == sl or w:sub(1, #sl + 1) == sl .. " "
+					end)
+				end
+			end
+		end
+
+		-- 4. Current character name match in TSM s@ keys (when realm is empty or an internal server name)
+		local allowCharFallback = (not rawRealm) or (ruleset ~= nil)
+		if not matched and allowCharFallback and #chars > 0 then
+			if fullName then
+				local fl = fullName:lower()
+				matched = UniqueCharMatchRealm(chars, faction, nil, function(w) return w == fl end)
+			end
+			if not matched and shortName then
+				local sl = shortName:lower()
+				matched = UniqueCharMatchRealm(chars, faction, nil, function(w)
+					return w == sl or w:sub(1, #sl + 1) == sl .. " "
+				end)
+			end
+		end
+
+		-- 5. Sole TSM realm fallback (only when no realm name and no ruleset were detected)
+		if not matched and not rawRealm and not ruleset then
+			local only, n = nil, 0
+			for r in pairs(realms) do only = r; n = n + 1 end
+			if n == 1 then matched = only end
+		end
+
+		if matched then
+			if not faction then
+				local sole = SoleFactionForRealm(factions, matched)
+				if sole then faction = sole end
+			elseif factions[matched] then
+				local fl = faction:lower()
+				for f in pairs(factions[matched]) do
+					if f:lower() == fl then faction = f; break end
+				end
+			end
+			return matched, faction, true
+		end
+	end
+
+	return rawRealm or NS.RulesetToDisplayName(ruleset), faction, false
+end
+
+
 local function CharKey()
 	local n = (UnitName and UnitName("player")) or "Player"
 	local realm = (GetRealmName and GetRealmName()) or ""
@@ -1000,7 +1336,7 @@ local function AddName(names, s)
 end
 
 local function RecipeList()
-	local raw = UmbralMarketData
+	local raw = NS.GetMarketData()
 	if type(raw) == "table" and type(raw.recipes) == "table" then return raw.recipes end
 	return nil
 end
@@ -1470,21 +1806,37 @@ end
 local function CraftProfitLearnedForChar()
 	local cp = CraftProfitDB
 	if type(cp) ~= "table" or type(cp.learned) ~= "table" then return nil end
-	local first, surname
-	if UnitName then first, surname = UnitName("player") end
+	local first, full, surname
+	if NS.GetCharacterNames then
+		first, full, surname = NS.GetCharacterNames()
+	elseif UnitName then
+		first, surname = UnitName("player")
+		if type(first) == "string" and first ~= "" and type(surname) == "string" and surname ~= "" then
+			full = first .. " " .. surname
+		end
+	end
 	if type(first) ~= "string" or first == "" then return nil end
-	local full = first
-	if type(surname) == "string" and surname ~= "" then full = first .. " " .. surname end
+	full = full or first
 	local realms = {}
+	local function addRealm(r)
+		if type(r) == "string" and r ~= "" then
+			realms[(r:gsub("[%s%-']", "")):lower()] = true
+			realms[r:lower()] = true
+		end
+	end
 	if GetNormalizedRealmName then
 		local ok, r = pcall(GetNormalizedRealmName)
-		if ok and type(r) == "string" and r ~= "" then realms[r:lower()] = true end
+		if ok then addRealm(r) end
 	end
 	if GetRealmName then
 		local ok, r = pcall(GetRealmName)
-		if ok and type(r) == "string" and r ~= "" then
-			realms[(r:gsub("[%s%-']", "")):lower()] = true
-			realms[r:lower()] = true
+		if ok then addRealm(r) end
+	end
+	if NS.DetectCharacterRuleset then
+		local rs = NS.DetectCharacterRuleset()
+		if rs then
+			addRealm(rs)
+			if NS.RulesetToDisplayName then addRealm(NS.RulesetToDisplayName(rs)) end
 		end
 	end
 	local function RealmOK(r)
@@ -1700,6 +2052,10 @@ local function CurrentRealmNorm()
 		local ok, v = pcall(GetRealmName)
 		if ok and type(v) == "string" then r = v end
 	end
+	if r == "" and NS.DetectCharacterRuleset then
+		local rs = NS.DetectCharacterRuleset()
+		if type(rs) == "string" and rs ~= "" then r = rs end
+	end
 	return RealmNorm(r)
 end
 
@@ -1898,6 +2254,11 @@ local function FullNameFromGoldData(first)
 	local db = NS.db
 	local gt = type(db) == "table" and db.goldTracker or nil
 	if type(gt) == "table" then Scan(gt.charGold); Scan(gt.goldLog); Scan(gt.charClass) end
+	if type(db) == "table" and type(db.goldTrackerByRealm) == "table" then
+		for _, b in pairs(db.goldTrackerByRealm) do
+			if type(b) == "table" and b ~= gt then Scan(b.charGold); Scan(b.goldLog); Scan(b.charClass) end
+		end
+	end
 	local tsm = rawget(_G, "TradeSkillMasterDB")
 	if type(tsm) == "table" then
 		for realmKey, rd in pairs(tsm) do
@@ -1938,7 +2299,7 @@ local function FullCharName(charKey, c, index, cur)
 	return FullNameFromGoldData(first)
 end
 
--- "Charm-" -> "Charm Trout" when the surname is known; "Name - Realm" only when saved characters span several realms.
+-- "First-" -> "First Last" when the surname is known; "Name - Realm" only when saved characters span several realms.
 function NS.FormatCharName(charKey, multiRealm)
 	local index, cur = CharIndex()
 	if multiRealm == nil then multiRealm = MultiRealm(index) end
@@ -2341,7 +2702,7 @@ end
 -- Every WoW global is checked before use, so nothing errors if it is missing.
 -- ---------------------------------------------------------------------------
 local function DataItemName(itemId)
-	local raw = UmbralMarketData
+	local raw = NS.GetMarketData()
 	if type(raw) ~= "table" or not itemId then return nil end
 	local it = type(raw.items) == "table" and raw.items[itemId] or nil
 	if type(it) == "table" and it.name then return it.name end
@@ -2455,10 +2816,31 @@ function NS.HandleShiftClick(itemId, name, button)
 	return true
 end
 
+-- SavedVariables writes every table reference separately, so a top-level alias of the active
+-- per-house / per-realm bucket (db.hourlySnap, db.liveScan, db.goldTracker) would be stored twice.
+-- Runtime code keeps the alias for backward-compatible readers; right before SavedVariables are
+-- written (PLAYER_LOGOUT, also fired on /reload and exit) drop any top-level table that is the
+-- same table as a bucket. Distinct legacy tables that were never migrated are kept.
+function NS.StripSavedVariableAliases(db)
+	db = db or NS.db or rawget(_G, "UmbralMarketDB")
+	if type(db) ~= "table" then return end
+	local function IsBucket(top, store)
+		if type(top) ~= "table" or type(store) ~= "table" then return false end
+		for _, b in pairs(store) do
+			if b == top then return true end
+		end
+		return false
+	end
+	if IsBucket(db.hourlySnap, db.hourlySnapByHouse) then db.hourlySnap = nil end
+	if IsBucket(db.liveScan, db.liveScanByHouse) then db.liveScan = nil end
+	if IsBucket(db.goldTracker, db.goldTrackerByRealm) then db.goldTracker = nil end
+end
+
 if CreateFrame then
 	local boot = CreateFrame("Frame")
 	boot:RegisterEvent("ADDON_LOADED")
 	boot:RegisterEvent("PLAYER_LOGIN")
+	pcall(boot.RegisterEvent, boot, "PLAYER_LOGOUT")
 	-- pcall: Classic clients without a given modern event never error
 	for _, ev in ipairs({ "TRADE_SKILL_SHOW", "TRADE_SKILL_UPDATE", "TRADE_SKILL_LIST_UPDATE", "TRADE_SKILL_DATA_SOURCE_CHANGED",
 		"CRAFT_SHOW", "CRAFT_UPDATE", "PLAYER_ENTERING_WORLD", "SPELLS_CHANGED", "SKILL_LINES_CHANGED",
@@ -2491,6 +2873,10 @@ if CreateFrame then
 			end
 			return
 		end
+		if event == "PLAYER_LOGOUT" then
+			pcall(NS.StripSavedVariableAliases)
+			return
+		end
 		if event == "ADDON_LOADED" and arg1 == ADDON_NAME then
 			if type(UmbralMarketDB) ~= "table" then UmbralMarketDB = {} end
 			ApplyDefaults(UmbralMarketDB, DEFAULTS)
@@ -2510,19 +2896,24 @@ if CreateFrame then
 				UmbralMarketDB.v110DashboardDefaulted = true
 				UmbralMarketDB.activeTab = "dashboard"
 			end
+		elseif event == "PLAYER_LOGIN" then
+			-- Build after PLAYER_LOGIN so character GUID, name, realm, and faction are available for per-character house selection.
 			if NS.Engine and NS.Engine.Build then
 				NS.Engine:Build()
 			end
-		elseif event == "PLAYER_LOGIN" then
 			if NS.db then NS.ScheduleKnownScan(1.0) end
 			if NS.Minimap and NS.Minimap.Init then
 				NS.Minimap:Init()
 			end
+			if NS.NeedsRealmPicker and NS.NeedsRealmPicker() and NS.RealmPicker and NS.RealmPicker.Open then
+				NS.RealmPicker:Open({ firstLaunch = true })
+			end
 		end
 	end)
 
-	SLASH_UMBRALMARKET1 = "/umbral"
+	SLASH_UMBRALMARKET1 = "/tradewind"
 	SLASH_UMBRALMARKET2 = "/um"
+	SLASH_UMBRALMARKET3 = "/umbral"
 	SlashCmdList["UMBRALMARKET"] = function(msg)
 		local cmd = (msg or ""):lower():gsub("^%s+", ""):gsub("%s+$", "")
 		if cmd == "reset" then
@@ -2563,8 +2954,13 @@ if CreateFrame then
 			-- v1.0.4: Favorites is its own top-level tab
 			if NS.UI then NS.UI:ShowTab("favorites") end
 			return
+		elseif cmd == "realm" or cmd == "house" then
+			if NS.RealmPicker and NS.RealmPicker.Open then
+				NS.RealmPicker:Open({ firstLaunch = false })
+			end
+			return
 		elseif cmd == "help" then
-			NS.Print("Commands: /um (toggle), /um dash | cheap | dear | low | cd | crafts | favorites | bubble | raid | reset")
+			NS.Print("Commands: /tradewind or /um (toggle), /um dash | cheap | dear | low | cd | crafts | favorites | bubble | raid | realm | reset")
 			return
 		end
 		if NS.UI then NS.UI:Toggle() end

@@ -357,11 +357,11 @@ function FT:Create(parent)
 	slider:SetPoint("BOTTOMRIGHT", -2, 18)
 	slider:SetMinMaxValues(0, 0)
 	slider:SetValueStep(1)
-	slider:SetValue(0)
 	slider:SetScript("OnValueChanged", function(_, value)
 		self.scrollOffset = floor((value or 0) + 0.5)
 		self:RenderVisibleRows()
 	end)
+	slider:SetValue(0)
 	self.slider = slider
 
 	local function wheel(_, delta)
@@ -573,7 +573,38 @@ end
 function FT:Refresh(keepScroll)
 	if not self.frame then return end
 	local E = NS.Engine
-	if not E.ready then return end
+	if not E.ready then
+		-- No snapshot for the selected house: clear favorite rows, detail, counters, and refresh shopping lists
+		self.filtered = {}
+		self.selected = nil
+		self.totalStarred = 0
+		for _, row in ipairs(self.rows or {}) do if row then row.data = nil; row:Hide() end end
+		if self.countLbl then self.countLbl:SetText("0 favorites") end
+		if self.emptyLbl then
+			self.emptyLbl:SetText("No price data for the selected auction house yet.")
+			self.emptyLbl:Show()
+		end
+		if self.slider then
+			self.scrollOffset = 0
+			self.slider:SetMinMaxValues(0, 0)
+			self.slider:SetValue(0)
+		end
+		if self.UpdateDetail then self:UpdateDetail() end
+		if self.subBar then
+			self:EnsureRowListButtons()
+			if self.subView == nil then
+				self.subView = (NS.db and NS.db.favSubView) or "starred"
+				local lists = self.subView == "lists"
+				if self.bar then self.bar:SetShown(not lists) end
+				if self.gridBox then self.gridBox:SetShown(not lists) end
+				if self.detail then self.detail:SetShown(not lists) end
+				if self.shopView then self.shopView:SetShown(lists) end
+			end
+			self:RefreshShoppingLists()
+			self:UpdateSubTabs()
+		end
+		return
+	end
 	if self.subBar then
 		self:EnsureRowListButtons()
 		if self.subView == nil then self:SetSubView((NS.db and NS.db.favSubView) or "starred"); return end
@@ -688,6 +719,7 @@ function FT:UpdateScrollRange()
 end
 
 function FT:RenderVisibleRows()
+	if not self.rows then return end -- slider may fire OnValueChanged during Create, before the row pool exists
 	local vis = self.visibleCount or 10
 	local off = self.scrollOffset or 0
 	for i = 1, #self.rows do

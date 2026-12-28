@@ -24,21 +24,7 @@ function RT:Create(parent)
 	self.roleBox = roleBox
 
 	self.roleBtns = {}
-	local roles = (NS.Engine.raidCost and NS.Engine.raidCost.roles) or {}
-	local rx, ry = 8, -6
-	for i, role in ipairs(roles) do
-		local b = T.CreatePill(roleBox, role.label, 21, function()
-			NS.db.raidRole = role.id
-			RT:Refresh()
-		end)
-		if i == 8 then
-			rx = 8
-			ry = -30
-		end
-		b:SetPoint("TOPLEFT", rx, ry)
-		rx = rx + b:GetWidth() + 4
-		self.roleBtns[role.id] = b
-	end
+	self:EnsureRoleButtons()
 
 	-- 2) Night Mode + Optional Consumables bar
 	local ctrl = CreateFrame("Frame", nil, f)
@@ -122,17 +108,7 @@ function RT:Create(parent)
 	k2:SetTextColor(unpack(C.bronze))
 
 	self.groupBtns = {}
-	local raids = (NS.Engine.raidCost and NS.Engine.raidCost.group and NS.Engine.raidCost.group.raids) or {}
-	local gx = 12
-	for _, rd in ipairs(raids) do
-		local b = T.CreatePill(side, rd.label .. " (" .. rd.size .. ")", 21, function()
-			NS.db.raidGroup = rd.id
-			RT:Refresh()
-		end)
-		b:SetPoint("TOPLEFT", gx, -132)
-		gx = gx + b:GetWidth() + 4
-		self.groupBtns[rd.id] = b
-	end
+	self:EnsureGroupButtons()
 
 	self.groupTotal = side:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
 	self.groupTotal:SetPoint("TOPLEFT", 14, -162)
@@ -294,8 +270,65 @@ function RT:Create(parent)
 	return f
 end
 
+function RT:EnsureRoleButtons()
+	if not self.roleBox then return end
+	self.roleBtns = self.roleBtns or {}
+	if next(self.roleBtns) ~= nil then return end
+	local roles = (NS.Engine.raidCost and NS.Engine.raidCost.roles) or {}
+	if #roles == 0 then return end
+	local rx, ry = 8, -6
+	for i, role in ipairs(roles) do
+		local b = T.CreatePill(self.roleBox, role.label, 21, function()
+			NS.db.raidRole = role.id
+			RT:Refresh()
+		end)
+		if i == 8 then
+			rx = 8
+			ry = -30
+		end
+		b:SetPoint("TOPLEFT", rx, ry)
+		rx = rx + b:GetWidth() + 4
+		self.roleBtns[role.id] = b
+	end
+end
+
+function RT:EnsureGroupButtons()
+	if not self.side then return end
+	self.groupBtns = self.groupBtns or {}
+	if next(self.groupBtns) ~= nil then return end
+	local raids = (NS.Engine.raidCost and NS.Engine.raidCost.group and NS.Engine.raidCost.group.raids) or {}
+	if #raids == 0 then return end
+	local gx = 12
+	for _, rd in ipairs(raids) do
+		local b = T.CreatePill(self.side, rd.label .. " (" .. rd.size .. ")", 21, function()
+			NS.db.raidGroup = rd.id
+			RT:Refresh()
+		end)
+		b:SetPoint("TOPLEFT", gx, -132)
+		gx = gx + b:GetWidth() + 4
+		self.groupBtns[rd.id] = b
+	end
+end
+
+local function ClearRaidDisplay(self, msg)
+	self.lastResult = nil
+	for _, row in ipairs(self.rows or {}) do if row then row.lineData = nil; row:Hide() end end
+	if self.roleTitle then self.roleTitle:SetText("") end
+	if self.totalVal then self.totalVal:SetText("--") end
+	if self.totalSub then self.totalSub:SetText(msg or "No price data for the selected auction house yet.") end
+	if self.groupTotal then self.groupTotal:SetText("") end
+	if self.groupList then self.groupList:SetText("") end
+end
+
 function RT:Refresh()
-	if not self.frame or not NS.Engine.ready then return end
+	if not self.frame then return end
+	if not NS.Engine.ready then
+		-- No snapshot for the selected house: clear raid lines, role title, totals, and group split
+		ClearRaidDisplay(self, "No price data for the selected auction house yet.")
+		return
+	end
+	self:EnsureRoleButtons()
+	self:EnsureGroupButtons()
 	local roleId = NS.db.raidRole or "caster"
 	local nightMode = NS.db.raidNight or "relaxed"
 	local opt = NS.db.raidOpt or {}
@@ -308,12 +341,25 @@ function RT:Refresh()
 	self.btnHpot:SetActive(opt.hpot)
 
 	local res = NS.Engine:ComputeRaidRole(roleId, nightMode, opt)
-	if not res then return end
+	if not res then
+		ClearRaidDisplay(self, "No raid cost data for the selected auction house yet.")
+		return
+	end
 	self.lastResult = res
 
 	self.roleTitle:SetText(res.role.label .. "  |cff978a73(" .. (nightMode == "progress" and "Progress" or "Relaxed") .. ")|r")
 	self.totalVal:SetText(NS.FormatMoney(res.total))
-	self.totalSub:SetText(string.format("%d of %d active lines priced live (House 123)", res.listedCount, res.neededCount))
+	-- Label with the active house: the snapshot's own house, else the selected house
+	local house = NS.Engine.meta and tonumber(NS.Engine.meta.house) or nil
+	if not house and NS.GetSelectedHouse then
+		local okSel, sel = pcall(NS.GetSelectedHouse)
+		if okSel and type(sel) == "table" then house = tonumber(sel.house) end
+	end
+	if house and house > 0 then
+		self.totalSub:SetText(string.format("%d of %d active lines priced live (House %d)", res.listedCount, res.neededCount, house))
+	else
+		self.totalSub:SetText(string.format("%d of %d active lines priced live", res.listedCount, res.neededCount))
+	end
 
 	for i, row in ipairs(self.rows) do
 		local ld = res.lines[i]
@@ -376,5 +422,8 @@ function RT:Refresh()
 		table.sort(lines)
 		self.groupTotal:SetText("|cfff3c95fRaid Total:|r " .. NS.FormatMoney(grandTotal))
 		self.groupList:SetText(table.concat(lines, "\n"))
+	else
+		if self.groupTotal then self.groupTotal:SetText("") end
+		if self.groupList then self.groupList:SetText("") end
 	end
 end

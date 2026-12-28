@@ -40,19 +40,31 @@ local function LiveCount(id, includeBank)
 	return nil
 end
 
-local function CurrentCharKey()
-	local name, surname
-	if UnitName then name, surname = UnitName("player") end
-	if (type(surname) ~= "string" or surname == "") and type(UnitNameUnmodified) == "function" then
-		local ok, n2, s2 = pcall(UnitNameUnmodified, "player")
-		if ok and type(s2) == "string" and s2 ~= "" then
-			surname = s2
-			if type(n2) == "string" and n2 ~= "" then name = name or n2 end
+local function CurrentCharKey(db)
+	local name, fullName, surname
+	if NS.GetCharacterNames then
+		name, fullName, surname = NS.GetCharacterNames()
+	else
+		if UnitName then name, surname = UnitName("player") end
+		if (type(surname) ~= "string" or surname == "") and type(UnitNameUnmodified) == "function" then
+			local ok, n2, s2 = pcall(UnitNameUnmodified, "player")
+			if ok and type(s2) == "string" and s2 ~= "" then
+				surname = s2
+				if type(n2) == "string" and n2 ~= "" then name = name or n2 end
+			end
 		end
 	end
 	TT._surname = surname
-	local realm = GetRealmName and GetRealmName()
-	local faction = UnitFactionGroup and UnitFactionGroup("player")
+	TT._fullName = fullName
+	local realm, faction
+	if NS.ResolveCharacterTSMRealm then
+		realm, faction = NS.ResolveCharacterTSMRealm(db)
+	else
+		realm = GetRealmName and GetRealmName()
+		faction = UnitFactionGroup and UnitFactionGroup("player")
+	end
+	if type(realm) ~= "string" or realm == "" then realm = nil end
+	if type(faction) ~= "string" or faction == "" then faction = nil end
 	if not (name and realm and faction) then return nil end
 	return name, faction, realm
 end
@@ -73,6 +85,7 @@ local function HasResolvedMe(list)
 end
 
 local function TSMInventoryTables(db, me, faction, realm)
+	if type(db) ~= "table" or type(realm) ~= "string" or realm == "" then return {} end
 	local idx = tsmInvIndex
 	local surname = TT._surname
 	if idx and idx.db == db and idx.me == me and idx.faction == faction and idx.realm == realm and #idx.list > 0 then
@@ -158,8 +171,8 @@ BestBagMatch = function(list, cands)
 	return best
 end
 
--- Which TSM character is the one logged in? TSM keys use the full RP name ("Charm Trout") while
--- UnitName("player") can return only the first name ("Charm"). Match exactly, by first + surname
+-- Which TSM character is the one logged in? TSM keys use the full RP name ("First Last") while
+-- UnitName("player") can return only the first name ("First"). Match exactly, by first + surname
 -- when the client gives one, or when exactly one saved character starts with "<first> ".
 MarkCurrentChar = function(list, me, surname)
 	local meL = tostring(me or ""):lower()
@@ -179,7 +192,7 @@ MarkCurrentChar = function(list, me, surname)
 			end
 		end
 		if n ~= 1 then prefixOnly = nil end
-		-- Several saved characters share this first name ("Charm Trout" and "Charm Banker").
+		-- Several saved characters share this first name ("First Last" and "First Alt").
 		-- Pick the one whose saved bag contents best match what is in your bags right now.
 		if n > 1 then prefixOnly = BestBagMatch(list, cands) end
 	end
@@ -192,7 +205,7 @@ end
 local function TSMInventory(id)
 	local db = rawget(_G, "TradeSkillMasterDB")
 	if type(db) ~= "table" then return nil end
-	local me, faction, realm = CurrentCharKey()
+	local me, faction, realm = CurrentCharKey(db)
 	local parts = { bags = 0, bank = 0, mail = 0, ah = 0 }
 	local foundMe, any = false, false
 	local key = "i:" .. id
@@ -261,7 +274,7 @@ function TT:GetOnHandLocations(id)
 	local any = false
 	local myName
 	if type(db) == "table" then
-		local meK, faction, realm = CurrentCharKey()
+		local meK, faction, realm = CurrentCharKey(db)
 		local key = "i:" .. id
 		for _, e in ipairs(TSMInventoryTables(db, meK, faction, realm)) do
 			any = true
@@ -623,18 +636,19 @@ function TT:BuildLines(id, stackCount)
 	if not known then return nil end
 
 	local lines = {}
-	local meta = (E and E.meta) or (UmbralMarketData and UmbralMarketData.meta) or {}
+	local activeRaw = NS.GetMarketData()
+	local meta = (E and E.meta) or (type(activeRaw) == "table" and activeRaw.meta) or {}
 	local ts = meta.scanned or meta.ts or meta.generatedAt
 	local age
 	if isLive then
 		local lbl = (NS.UmbralScan and NS.UmbralScan.FormatLiveAge) and NS.UmbralScan:FormatLiveAge(liveAge) or "Live"
 		age = UP .. lbl .. "|r"
-	elseif customSrc and (prefSrc == "tsm" or prefSrc == "auctionator") and prefMeta and prefMeta.label then
+	elseif (prefSrc == "tsm" or prefSrc == "auctionator") and prefMeta and prefMeta.label then
 		age = MUTED .. prefMeta.label .. "|r"
 	else
 		age = (ts and NS.FormatAgo) and (MUTED .. NS.FormatAgo(ts) .. "|r") or ""
 	end
-	local hdrLeft = (mult > 1) and ("|cfff3c95fUmbral Market|r " .. MUTED .. "(x" .. mult .. ")|r") or "|cfff3c95fUmbral Market|r"
+	local hdrLeft = (mult > 1) and ("|cfff3c95fTradewind|r " .. MUTED .. "(x" .. mult .. ")|r") or "|cfff3c95fTradewind|r"
 	lines[#lines + 1] = { hdrLeft, age }
 
 	-- v1.1.0: each enabled line is built by key, then drawn in the user's tooltipOrder.

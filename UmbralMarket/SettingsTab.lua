@@ -13,6 +13,8 @@ local floor, max, min, abs = math.floor, math.max, math.min, math.abs
 local LEFT_FRAC = 0.60      -- Item Tooltips card share of the tab width
 local LEFT_COL_W = 268      -- options column inside the Item Tooltips card
 local ROW_H = 24            -- draggable tooltip-line row height
+-- y of the credits divider: below cbPct (top at -136 - ROW_H*8 - 8, height 24) plus a 10px gap
+local CREDITS_DIV_Y = -136 - ROW_H * 8 - 8 - 24 - 10
 local DRAG_THRESHOLD = 4    -- px of vertical movement before a press becomes a drag
 local MUTED = "|cff8f8472"
 
@@ -68,7 +70,7 @@ end
 
 -- Tooltip line rows, keyed by the tooltipOrder keys.
 local LINE_DEFS = {
-	price = { "AH price", "tooltipShowPrice", "Lowest current Auction House buyout (uses live UmbralScan when fresher)." },
+	price = { "AH price", "tooltipShowPrice", "Lowest current Auction House buyout (uses live Tradewind Scan when fresher)." },
 	avg7d = { "7-day avg, vs 7d % & listed", "tooltipShow7d", "7-day average AH price, optional % difference vs 7d, and current listed count." },
 	sold = { "Sold per day", "tooltipShowSold", "Estimated average units sold per day on your realm." },
 	myAvgSale = { "Your avg sale price", "tooltipShowMyAvgSale", "Your personal average AH sale price from your sales ledger." },
@@ -377,7 +379,7 @@ function ST:UpdatePreview()
 	local enabled = Get("tooltipEnabled") ~= false
 	local shownKeys = {}
 	if enabled then
-		entries[#entries + 1] = { "|cfff3c95fUmbral Market|r", MUTED .. "12m ago|r", spacer = true }
+		entries[#entries + 1] = { "|cfff3c95fTradewind|r", MUTED .. "12m ago|r", spacer = true }
 		for _, key in ipairs(NS.GetTooltipOrder and NS.GetTooltipOrder() or {}) do
 			local def = LINE_DEFS[key]
 			local pv = PREVIEW_LINES[key]
@@ -442,7 +444,7 @@ end
 -- ---------------------------------------------------------------------------
 local PS_ROW_H = 22
 local PS_DEFS = {
-	live = { "Live UmbralScan", "Your most recent in-game UmbralScan of the Auction House (used while it is fresher than the Umbral Market snapshot)." },
+	live = { "Live Scan", "Your most recent in-game Tradewind Scan of the Auction House (used while it is fresher than the Umbral Market snapshot)." },
 	umbral = { "Umbral Market", "The Umbral Market realm snapshot price (umbralmarket.com data bundled with this addon)." },
 	tsm = { "TSM", "TradeSkillMaster minimum buyout (DBMinBuyout), falling back to DBMarket. Skipped when TSM is not loaded." },
 	auctionator = { "Auctionator", "Auctionator's latest scanned price for the item. Skipped when Auctionator is not loaded." },
@@ -698,15 +700,15 @@ function ST:Create(parent)
 	self.right = right
 
 	-- Left column: master toggles + draggable rows
-	self.cbEnabled = MakeCheck(left, "Enable Umbral Market item tooltips", "tooltipEnabled")
+	self.cbEnabled = MakeCheck(left, "Enable Tradewind item tooltips", "tooltipEnabled")
 	self.cbEnabled:SetPoint("TOPLEFT", left, "TOPLEFT", 14, -46)
 	self.cbShift = MakeCheck(left, "Only show tooltips while holding Shift", "tooltipShiftOnly")
 	self.cbShift:SetPoint("TOPLEFT", self.cbEnabled, "BOTTOMLEFT", 0, -4)
 
 	local div = left:CreateTexture(nil, "ARTWORK")
 	div:SetHeight(1)
-	div:SetPoint("TOPLEFT", 14, -108)
-	div:SetPoint("LEFT", left, "TOPLEFT", LEFT_COL_W - 4, -108)
+	div:SetPoint("TOPLEFT", left, "TOPLEFT", 14, -108)
+	div:SetPoint("TOPRIGHT", left, "TOPLEFT", LEFT_COL_W - 4, -108)
 	div:SetColorTexture(unpack(C.lineMed or C.bronze))
 	local sub = left:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
 	sub:SetPoint("TOPLEFT", 18, -116)
@@ -754,6 +756,31 @@ function ST:Create(parent)
 	-- v1.1.0: toggle the colored % vs 7-day average on the 7-day average line
 	self.cbPct = MakeCheck(left, "Show % vs 7-day avg", "tooltipShowPct")
 	self.cbPct:SetPoint("TOPLEFT", left, "TOPLEFT", 18, -136 - ROW_H * 8 - 8)
+
+	-- Visible data-provider & addon attribution (always shown on Settings tab).
+	-- Laid out top-down under the "% vs 7-day avg" toggle so wrapped credit lines grow
+	-- downward and never run into the header, even at the minimum window size.
+	local cdiv = left:CreateTexture(nil, "ARTWORK")
+	cdiv:SetHeight(1)
+	cdiv:SetPoint("TOPLEFT", self.cbPct, "BOTTOMLEFT", -4, -10)
+	cdiv:SetPoint("TOPRIGHT", left, "TOPLEFT", LEFT_COL_W - 4, CREDITS_DIV_Y)
+	cdiv:SetColorTexture(unpack(C.lineMed or C.bronze))
+	self.creditsDivider = cdiv
+
+	local cHdr = left:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+	cHdr:SetPoint("TOPLEFT", cdiv, "BOTTOMLEFT", 2, -6)
+	cHdr:SetTextColor(unpack(C.bronze))
+	cHdr:SetText("Credits (Unofficial Addon)")
+	self.creditsHeader = cHdr
+
+	local cBody = left:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+	cBody:SetPoint("TOPLEFT", cHdr, "BOTTOMLEFT", 0, -4)
+	cBody:SetWidth(LEFT_COL_W - 24)
+	cBody:SetJustifyH("LEFT")
+	if cBody.SetWordWrap then cBody:SetWordWrap(true) end
+	cBody:SetTextColor(unpack(C.textMuted or C.text))
+	cBody:SetText("Data by Umbral Market (umbralmarket.com/forever)\nPricing data from TradeSkillMaster (tradeskillmaster.com)")
+	self.creditsText = cBody
 
 	-- Right column: live preview
 	local pcol = CreateFrame("Frame", nil, left)
@@ -821,43 +848,75 @@ function ST:Create(parent)
 	end)
 	self.cbMinimap:SetPoint("TOPLEFT", right, "TOPLEFT", 14, -112)
 	self.cbTSM = MakeCheck(right, "Auto-import TSM gold history on startup", "autoImportTSM")
-	self.cbTSM:SetPoint("TOPLEFT", self.cbMinimap, "BOTTOMLEFT", 0, -2)
+	self.cbTSM:SetPoint("TOPLEFT", self.cbMinimap, "BOTTOMLEFT", 0, 0)
 	self.cbHeaderGold = MakeCheck(right, "Show player gold in header", "showHeaderGold", function()
 		if NS.UI and NS.UI.UpdateHeaderGold then NS.UI:UpdateHeaderGold() end
 	end)
-	self.cbHeaderGold:SetPoint("TOPLEFT", self.cbTSM, "BOTTOMLEFT", 0, -2)
-	self.cbUmbralScan = MakeCheck(right, "Show UmbralScan button on AH", "showUmbralScanButton", function()
+	self.cbHeaderGold:SetPoint("TOPLEFT", self.cbTSM, "BOTTOMLEFT", 0, 0)
+	self.cbUmbralScan = MakeCheck(right, "Show Tradewind Scan button on AH", "showUmbralScanButton", function()
 		if NS.UmbralScan and NS.UmbralScan.ApplyVisibility then NS.UmbralScan:ApplyVisibility() end
 	end)
-	self.cbUmbralScan:SetPoint("TOPLEFT", self.cbHeaderGold, "BOTTOMLEFT", 0, -2)
+	self.cbUmbralScan:SetPoint("TOPLEFT", self.cbHeaderGold, "BOTTOMLEFT", 0, 0)
 	self.cbAHQueue = MakeCheck(right, "Show Craft Queue beside Auction House", "showAHQueuePanel", function()
 		if NS.CraftQueue and NS.CraftQueue.ApplyVisibility then NS.CraftQueue:ApplyVisibility() end
 	end)
-	self.cbAHQueue:SetPoint("TOPLEFT", self.cbUmbralScan, "BOTTOMLEFT", 0, -2)
+	self.cbAHQueue:SetPoint("TOPLEFT", self.cbUmbralScan, "BOTTOMLEFT", 0, 0)
 	self.cbProfQueue = MakeCheck(right, "Show Craft Queue beside Profession window", "showProfessionQueuePanel", function()
 		if NS.CraftQueue and NS.CraftQueue.ApplyVisibility then NS.CraftQueue:ApplyVisibility() end
 	end)
-	self.cbProfQueue:SetPoint("TOPLEFT", self.cbAHQueue, "BOTTOMLEFT", 0, -2)
+	self.cbProfQueue:SetPoint("TOPLEFT", self.cbAHQueue, "BOTTOMLEFT", 0, 0)
 	self.cbProfOverlay = MakeCheck(right, "Show profit in profession & trainer windows", "showProfessionOverlay", function()
 		if NS.ProfessionOverlay and NS.ProfessionOverlay.ApplyVisibility then NS.ProfessionOverlay:ApplyVisibility() end
 	end)
-	self.cbProfOverlay:SetPoint("TOPLEFT", self.cbProfQueue, "BOTTOMLEFT", 0, -2)
+	self.cbProfOverlay:SetPoint("TOPLEFT", self.cbProfQueue, "BOTTOMLEFT", 0, 0)
 	self.cbVendorBuy = MakeCheck(right, "Offer to buy queued reagents at vendors", "promptVendorBuy")
-	self.cbVendorBuy:SetPoint("TOPLEFT", self.cbProfOverlay, "BOTTOMLEFT", 0, -2)
+	self.cbVendorBuy:SetPoint("TOPLEFT", self.cbProfOverlay, "BOTTOMLEFT", 0, 0)
 	self.cbProfitPct = MakeCheck(right, "Show % margin in Profit / Craft box", "showProfitMarginPct", function()
 		if NS.CraftsTab and NS.CraftsTab.selected and NS.CraftsTab.UpdateDetail then
 			pcall(NS.CraftsTab.UpdateDetail, NS.CraftsTab, NS.CraftsTab.selected)
 		end
 	end)
-	self.cbProfitPct:SetPoint("TOPLEFT", self.cbVendorBuy, "BOTTOMLEFT", 0, -2)
+	self.cbProfitPct:SetPoint("TOPLEFT", self.cbVendorBuy, "BOTTOMLEFT", 0, 0)
 
-	-- reset buttons stacked so they fit the narrower (~40%) card at 880x560
-	self.btnResetWindow = MakeButton(right, "Reset Window Position", 190, function()
+	-- Realm / Auction House picker & revert section
+	local rdiv = right:CreateTexture(nil, "ARTWORK")
+	rdiv:SetHeight(1)
+	rdiv:SetPoint("BOTTOMLEFT", right, "BOTTOMLEFT", 14, 112)
+	rdiv:SetPoint("BOTTOMRIGHT", right, "BOTTOMRIGHT", -14, 112)
+	rdiv:SetColorTexture(unpack(C.lineMed or C.bronze))
+	self.realmDivider = rdiv
+
+	local rlbl = right:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+	rlbl:SetPoint("BOTTOMLEFT", right, "BOTTOMLEFT", 16, 92)
+	rlbl:SetPoint("BOTTOMRIGHT", right, "BOTTOMRIGHT", -16, 92)
+	rlbl:SetJustifyH("LEFT")
+	rlbl:SetTextColor(unpack(C.text))
+	rlbl:SetText("Realm: not selected")
+	self.realmLabel = rlbl
+
+	self.btnChangeRealm = T.CreatePill(right, "Change Realm...", 22, function()
+		if NS.RealmPicker and NS.RealmPicker.Open then
+			NS.RealmPicker:Open({ firstLaunch = false })
+		end
+	end)
+	self.btnChangeRealm:SetWidth(130)
+	self.btnChangeRealm:SetPoint("BOTTOMLEFT", right, "BOTTOMLEFT", 16, 66)
+
+	self.btnRevertRealm = T.CreatePill(right, "Revert", 22, function()
+		if NS.RevertHouse then NS.RevertHouse() end
+		ST:Refresh()
+	end)
+	self.btnRevertRealm:SetWidth(76)
+	self.btnRevertRealm:SetPoint("LEFT", self.btnChangeRealm, "RIGHT", 8, 0)
+	self.btnRevertRealm:Hide()
+
+	-- reset buttons side-by-side so everything fits cleanly at 880x560
+	self.btnResetWindow = MakeButton(right, "Reset Window", 136, function()
 		NS.ResetLayout()
 		if NS.Print then NS.Print("Window size, position, and column widths reset.") end
 	end)
-	self.btnResetWindow:SetPoint("BOTTOMLEFT", right, "BOTTOMLEFT", 16, 46)
-	self.btnResetSettings = MakeButton(right, "Reset Settings to Defaults", 190, function()
+	self.btnResetWindow:SetPoint("BOTTOMLEFT", right, "BOTTOMLEFT", 16, 14)
+	self.btnResetSettings = MakeButton(right, "Reset Settings", 136, function()
 		NS.ResetSettings()
 		ST:LayoutRows()
 		ST:Refresh()
@@ -868,10 +927,10 @@ function ST:Create(parent)
 		ST:RefreshPriceViews()
 		if NS.Print then NS.Print("Settings reset to defaults.") end
 	end)
-	self.btnResetSettings:SetPoint("BOTTOMLEFT", right, "BOTTOMLEFT", 16, 16)
+	self.btnResetSettings:SetPoint("LEFT", self.btnResetWindow, "RIGHT", 8, 0)
 
 	local note2 = right:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-	note2:SetPoint("BOTTOMLEFT", self.btnResetWindow, "TOPLEFT", 2, 10)
+	note2:SetPoint("BOTTOMLEFT", right, "BOTTOMLEFT", 16, 44)
 	note2:SetPoint("RIGHT", right, "RIGHT", -16, 0)
 	note2:SetJustifyH("LEFT")
 	note2:SetTextColor(unpack(C.textMuted or C.bronze))
@@ -943,4 +1002,16 @@ function ST:Refresh()
 	self:UpdatePreview()
 	self:RefreshPriceSources()
 	self:LayoutPriceSources()
+	if self.realmLabel and NS.GetSelectedHouse then
+		local info = NS.GetSelectedHouse()
+		self.realmLabel:SetText("|cffc9a36bRealm:|r " .. (info and info.shortName or "Not selected"))
+	end
+	if self.btnRevertRealm and NS.GetPreviousHouse then
+		local prev = NS.GetPreviousHouse()
+		if prev then
+			self.btnRevertRealm:Show()
+		else
+			self.btnRevertRealm:Hide()
+		end
+	end
 end

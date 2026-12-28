@@ -1304,7 +1304,7 @@ local function AddFilterEntries(root)
 	if type(root) ~= "table" then return end
 	local function safe(fn, ...) if type(fn) == "function" then pcall(fn, root, ...) end end
 	safe(root.CreateDivider)
-	safe(root.CreateTitle, "Umbral Market")
+	safe(root.CreateTitle, "Tradewind")
 	if type(root.CreateCheckbox) == "function" then
 		pcall(root.CreateCheckbox, root, "Sort by profit",
 			function() return PO:GetSortMode() == "profit" end,
@@ -1593,12 +1593,13 @@ local function ScanNow()
 end
 
 local function SnapshotScanTime()
-	local meta = (NS.Engine and NS.Engine.meta) or (UmbralMarketData and UmbralMarketData.meta)
+	local activeRaw = NS.GetMarketData()
+	local meta = (NS.Engine and NS.Engine.meta) or (type(activeRaw) == "table" and activeRaw.meta)
 	if type(meta) ~= "table" then return 0 end
 	return tonumber(meta.scanned or meta.ts or meta.generatedAt) or 0
 end
 
--- Returns ts (number or nil), sourceKey ("live" | "umbral" | "tsm" | nil)
+-- Returns ts (number or nil), sourceKey ("live" | "umbral" | "tsm" | "auctionator" | nil)
 function PO:GetLastScanInfo()
 	local US = NS.UmbralScan
 	local live = (US and type(US.GetLastScan) == "function") and (tonumber(US:GetLastScan()) or 0) or 0
@@ -1610,8 +1611,14 @@ function PO:GetLastScanInfo()
 			return live, "live"
 		end
 	end
+	local stale = NS.IsUmbralSnapshotStale and NS.IsUmbralSnapshotStale()
+	if stale then
+		if NS.IsPriceSourceAvailable and NS.IsPriceSourceAvailable("tsm") then return snap > 0 and snap or nil, "tsm" end
+		if NS.IsPriceSourceAvailable and NS.IsPriceSourceAvailable("auctionator") then return snap > 0 and snap or nil, "auctionator" end
+	end
 	if snap > 0 then return snap, "umbral" end
 	if NS.IsPriceSourceAvailable and NS.IsPriceSourceAvailable("tsm") then return nil, "tsm" end
+	if NS.IsPriceSourceAvailable and NS.IsPriceSourceAvailable("auctionator") then return nil, "auctionator" end
 	return nil, nil
 end
 
@@ -1632,11 +1639,16 @@ end
 -- Returns labelText, ts, sourceKey
 function PO:LastScanLabelText()
 	local ts, src = self:GetLastScanInfo()
+	if src == "tsm" then
+		return (ts and ts > 0) and "Last scan: TSM (fallback)" or "Last scan: TSM", ts, src
+	end
+	if src == "auctionator" then
+		return (ts and ts > 0) and "Last scan: Auctionator (fallback)" or "Last scan: Auctionator", ts, src
+	end
 	if ts and ts > 0 then
 		local ago = NS.FormatAgo and NS.FormatAgo(ts) or ""
 		return "Last scan: " .. ago, ts, src
 	end
-	if src == "tsm" then return "Last scan: TSM", nil, src end
 	return "Last scan: No scan data", nil, nil
 end
 
@@ -1657,9 +1669,15 @@ function PO:LastScanTooltipLines()
 				lines[#lines + 1] = { "Umbral Market snapshot: " .. (NS.FormatAgo and NS.FormatAgo(snap) or ""), 0.65, 0.60, 0.50 }
 			end
 		end
-	elseif src == "tsm" then
-		lines[#lines + 1] = { "Source: TSM (fallback)", 0.78, 0.64, 0.42 }
-		lines[#lines + 1] = { "No Umbral Market scan data loaded.", 0.75, 0.70, 0.60 }
+	elseif src == "tsm" or src == "auctionator" then
+		local lbl = (src == "tsm") and "TSM" or "Auctionator"
+		lines[#lines + 1] = { "Source: " .. lbl .. " (fallback)", 0.78, 0.64, 0.42 }
+		local snap = SnapshotScanTime()
+		if snap > 0 then
+			lines[#lines + 1] = { "Umbral Market snapshot stale: " .. (NS.FormatAgo and NS.FormatAgo(snap) or ""), 0.65, 0.60, 0.50 }
+		else
+			lines[#lines + 1] = { "No Umbral Market scan data loaded.", 0.75, 0.70, 0.60 }
+		end
 	else
 		lines[#lines + 1] = { "No scan data", 0.75, 0.70, 0.60 }
 	end
@@ -1842,7 +1860,7 @@ function PO:InstallTrainerTooltip()
 		local owner = tooltip.GetOwner and tooltip:GetOwner()
 		if owner and owner.umProfit then
 			tooltip:AddLine(" ")
-			tooltip:AddLine("|cfff3c95fUmbral Market|r")
+			tooltip:AddLine("|cfff3c95fTradewind|r")
 			tooltip:AddLine(PO:SummaryTooltipText(owner.umProfit))
 			tooltip:Show()
 		end
