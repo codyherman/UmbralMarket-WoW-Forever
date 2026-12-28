@@ -338,17 +338,43 @@ end
 -- ---------------------------------------------------------------------------
 -- Craft profit: best profit per craft for any recipe that produces this item (any profession).
 -- ---------------------------------------------------------------------------
+-- Perf: index output item -> list of engine row REFERENCES (not copied profit numbers), so profit
+-- that CraftsTab:ApplyVendorNet (or live re-pricing) writes in place on the same rows is read live.
+-- Rebuilt when E.crafts / E.cooldowns are replaced or change length (house/data switches).
+local craftProfitIndex = nil
 local function CraftProfit(id)
 	local E = NS.Engine
 	if not E then return nil end
-	local best
-	for _, list in ipairs({ E.crafts or {}, E.cooldowns or {} }) do
-		for i = 1, #list do
-			local row = list[i]
-			if row.id == id and type(row.profit) == "number" then
-				if not best or row.profit > best then best = row.profit end
+	local crafts = E.crafts or {}
+	local cds = E.cooldowns or {}
+	local idx = craftProfitIndex
+	if not idx or idx.crafts ~= crafts or idx.cooldowns ~= cds
+		or idx.nCrafts ~= #crafts or idx.nCooldowns ~= #cds then
+		local byId = {}
+		for _, list in ipairs({ crafts, cds }) do
+			for i = 1, #list do
+				local row = list[i]
+				local rid = row and row.id
+				if rid then
+					local bucket = byId[rid]
+					if bucket then
+						bucket[#bucket + 1] = row
+					else
+						byId[rid] = { row }
+					end
+				end
 			end
 		end
+		idx = { crafts = crafts, cooldowns = cds, nCrafts = #crafts, nCooldowns = #cds, byId = byId }
+		craftProfitIndex = idx
+	end
+	local rows = idx.byId[id]
+	if not rows then return nil end
+	-- Best (highest) numeric profit among the recipes that produce this item, read live.
+	local best
+	for i = 1, #rows do
+		local p = rows[i].profit
+		if type(p) == "number" and (best == nil or p > best) then best = p end
 	end
 	return best
 end

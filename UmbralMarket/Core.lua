@@ -1,7 +1,7 @@
 -- Core namespace, Umbral Market bronze-and-gold palette, formatters, SavedVariables, and slash commands.
 local ADDON_NAME, NS = ...
 NS.name = ADDON_NAME
-NS.version = "1.2.1"
+NS.version = "1.2.2"
 
 local floor, abs, max, min = math.floor, math.abs, math.max, math.min
 
@@ -1104,6 +1104,12 @@ local function UniqueCharMatchRealm(chars, faction, allowedRealms, matchFn)
 	return nil
 end
 
+local tsmRealmCache = nil
+
+function NS.InvalidateTSMRealmCache()
+	tsmRealmCache = nil
+end
+
 -- Resolve the logged-in character's realm & faction against TradeSkillMasterDB.
 -- Returns: realm (string or nil), faction (string or nil), matchedInTSM (boolean).
 function NS.ResolveCharacterTSMRealm(tsm)
@@ -1115,6 +1121,36 @@ function NS.ResolveCharacterTSMRealm(tsm)
 	end
 	local ruleset = NS.DetectCharacterRuleset()
 	local shortName, fullName = NS.GetCharacterNames()
+	local houseKey = NS.GetSelectedHouseKey and NS.GetSelectedHouseKey() or nil
+
+	local c = tsmRealmCache
+	if c and c.tsm == tsm and c.rawRealm == rawRealm and c.inFaction == faction
+		and c.ruleset == ruleset and c.shortName == shortName and c.fullName == fullName
+		and c.houseKey == houseKey then
+		return c.outRealm, c.outFaction, c.matched
+	end
+
+	local function storeAndReturn(outRealm, outFaction, matched)
+		-- Don't cache a miss while TSM's saved data is still empty: TradeSkillMaster can fill the
+		-- same table in place later, and a cached miss would stick until the next invalidation.
+		if not matched and (type(tsm) ~= "table" or next(tsm) == nil) then
+			tsmRealmCache = nil
+			return outRealm, outFaction, matched
+		end
+		tsmRealmCache = {
+			tsm = tsm,
+			rawRealm = rawRealm,
+			inFaction = faction,
+			ruleset = ruleset,
+			shortName = shortName,
+			fullName = fullName,
+			houseKey = houseKey,
+			outRealm = outRealm,
+			outFaction = outFaction,
+			matched = matched,
+		}
+		return outRealm, outFaction, matched
+	end
 
 	if type(tsm) == "table" then
 		local realms, factions, chars = CollectTSMIndex(tsm)
@@ -1161,8 +1197,10 @@ function NS.ResolveCharacterTSMRealm(tsm)
 			end
 		end
 
-		-- 4. Current character name match in TSM s@ keys (when realm is empty or an internal server name)
-		local allowCharFallback = (not rawRealm) or (ruleset ~= nil)
+		-- 4. Current character name match in TSM s@ keys (only when no realm name AND no ruleset were detected;
+		-- when ruleset is known, step 3 already searched all realms of that ruleset, so falling back here
+		-- could pick a same-named character on a different ruleset).
+		local allowCharFallback = (not rawRealm) and (ruleset == nil)
 		if not matched and allowCharFallback and #chars > 0 then
 			if fullName then
 				local fl = fullName:lower()
@@ -1193,11 +1231,11 @@ function NS.ResolveCharacterTSMRealm(tsm)
 					if f:lower() == fl then faction = f; break end
 				end
 			end
-			return matched, faction, true
+			return storeAndReturn(matched, faction, true)
 		end
 	end
 
-	return rawRealm or NS.RulesetToDisplayName(ruleset), faction, false
+	return storeAndReturn(rawRealm or NS.RulesetToDisplayName(ruleset), faction, false)
 end
 
 
@@ -2862,6 +2900,9 @@ if CreateFrame then
 		elseif event == "TRADE_SKILL_UPDATE" or event == "CRAFT_UPDATE"
 			or event == "PLAYER_ENTERING_WORLD" or event == "SPELLS_CHANGED" or event == "SKILL_LINES_CHANGED"
 			or event == "NEW_RECIPE_LEARNED" or event == "LEARNED_SPELL_IN_TAB" then
+			if event == "PLAYER_ENTERING_WORLD" and NS.InvalidateTSMRealmCache then
+				NS.InvalidateTSMRealmCache()
+			end
 			if NS.db then
 				if event == "PLAYER_ENTERING_WORLD" then
 					NS.ScheduleKnownScan(1.0)

@@ -81,6 +81,7 @@ function CQ:RegisterListener(fn)
 end
 
 function CQ:NotifyChanged()
+	if self.InvalidateSummaryCache then self:InvalidateSummaryCache() end
 	for _, fn in ipairs(self.listeners) do pcall(fn) end
 	if self.deferNotify then
 		-- Craft completion: counts are updated now, panels redraw once (coalesced) shortly after.
@@ -294,23 +295,73 @@ end
 -- to Truesilver, row id 11480 = Arcanite Rod). So a recipe is identified by its exact spell /
 -- row id / recipe name FIRST; the output item id is only used when the caller gave no recipe
 -- identity at all, or when exactly one recipe makes that item.
-local function AllEngineRecipes()
-	local E = NS.Engine
-	if E and not E.ready and E.Build then pcall(E.Build, E) end
-	if not E then return {} end
-	local out = {}
-	for _, list in ipairs({ E.crafts or {}, E.cooldowns or {} }) do
-		for i = 1, #list do out[#out + 1] = list[i] end
-	end
-	return out
-end
-
 local function NormName(s)
 	if type(s) ~= "string" then return nil end
 	s = s:lower():gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")
 	s = s:gsub("^%s+", ""):gsub("%s+$", "")
 	if s == "" then return nil end
 	return s
+end
+
+local EMPTY_LIST = {}
+local recipeIndexCache = nil
+
+function CQ:InvalidateRecipeIndex()
+	recipeIndexCache = nil
+end
+
+local function GetEngineRecipeIndex()
+	local E = NS.Engine
+	if E and not E.ready and E.Build then pcall(E.Build, E) end
+	if not E then
+		return { bySpell = {}, bySpellOrRecipeId = {}, byName = {}, byOutId = {} }
+	end
+	local crafts = E.crafts or EMPTY_LIST
+	local cds = E.cooldowns or EMPTY_LIST
+	local raw = NS.GetMarketData and NS.GetMarketData() or nil
+	local idx = recipeIndexCache
+	if idx and idx.crafts == crafts and idx.cooldowns == cds and idx.raw == raw
+		and idx.nCrafts == #crafts and idx.nCooldowns == #cds then
+		return idx
+	end
+	local bySpell, bySpellOrRecipeId, byName, byOutId = {}, {}, {}, {}
+	local function addList(map, key, r)
+		local t = map[key]
+		if not t then t = {}; map[key] = t end
+		t[#t + 1] = r
+	end
+	for _, list in ipairs({ crafts, cds }) do
+		for i = 1, #list do
+			local r = list[i]
+			if type(r) == "table" then
+				local sp = r.spell
+				if sp and sp > 0 then
+					addList(bySpell, sp, r)
+					addList(bySpellOrRecipeId, sp, r)
+				end
+				local rid = r.recipeId
+				if rid and rid ~= sp then
+					addList(bySpellOrRecipeId, rid, r)
+				end
+				local nn = NormName(r.name)
+				if nn then addList(byName, nn, r) end
+				if r.id then addList(byOutId, r.id, r) end
+			end
+		end
+	end
+	idx = {
+		crafts = crafts,
+		cooldowns = cds,
+		raw = raw,
+		nCrafts = #crafts,
+		nCooldowns = #cds,
+		bySpell = bySpell,
+		bySpellOrRecipeId = bySpellOrRecipeId,
+		byName = byName,
+		byOutId = byOutId,
+	}
+	recipeIndexCache = idx
+	return idx
 end
 
 local function SameRecipe(a, b)
@@ -355,16 +406,15 @@ end
 
 -- Finds the engine recipe the caller means. Returns recipe, identityGiven.
 local function FindEngineRecipe(id, recipeId, spell, name, prof)
-	local all = AllEngineRecipes()
+	local idx = GetEngineRecipeIndex()
 	local n = NormName(name)
-	local nameHits = {}
-	if n then nameHits = FilterRecipes(all, function(r) return NormName(r.name) == n end) end
+	local nameHits = (n and idx.byName[n]) or EMPTY_LIST
 	local nameHit = NarrowCandidates(nameHits, id, nil, prof)
 	local identityGiven = (spell ~= nil) or (recipeId ~= nil) or (#nameHits > 0)
 
 	-- 1) explicit WoW spell id
 	if spell then
-		local hits = FilterRecipes(all, function(r) return r.spell == spell and r.spell > 0 end)
+		local hits = (spell > 0 and idx.bySpell[spell]) or EMPTY_LIST
 		local hit = NarrowCandidates(hits, id, name, prof)
 		if hit then
 			-- Saved entries written by the old output-item lookup can carry the transmute's
@@ -387,12 +437,7 @@ local function FindEngineRecipe(id, recipeId, spell, name, prof)
 		if nameHit and (recipeId == nameHit.spell or recipeId == nameHit.recipeId) then
 			return nameHit, identityGiven
 		end
-		local pool, seen = {}, {}
-		for _, r in ipairs(all) do
-			if (r.spell and r.spell == recipeId) or (r.recipeId and r.recipeId == recipeId) then
-				if not seen[r] then seen[r] = true; pool[#pool + 1] = r end
-			end
-		end
+		local pool = idx.bySpellOrRecipeId[recipeId] or EMPTY_LIST
 		local hit = NarrowCandidates(pool, id, name, prof)
 		if hit then return hit, identityGiven end
 		if nameHit then return nameHit, identityGiven end
@@ -405,7 +450,7 @@ local function FindEngineRecipe(id, recipeId, spell, name, prof)
 
 	-- 4) output item id, only when no recipe identity was given or only one recipe makes it
 	if id then
-		local outs = FilterRecipes(all, function(r) return r.id == id end)
+		local outs = idx.byOutId[id] or EMPTY_LIST
 		if #outs == 1 then return outs[1], identityGiven end
 		if #outs > 1 and not identityGiven then
 			if prof and prof ~= "" and prof ~= "Craft" then
@@ -688,11 +733,11 @@ end
 -- ---------------------------------------------------------------------------
 -- Reagent Summary & Profit Calculation
 -- ---------------------------------------------------------------------------
-function CQ:GetCraftableCount(entry)
+function CQ:GetCraftableCount(entry, preResolved)
 	-- First try live C_TradeSkillUI when profession window is open.
 	-- Blizzard's recipeID is the WoW spell id, so ask with the resolved spell first
 	-- (entry.recipeId may be the UmbralData row id).
-	local resolved = self:ResolveRecipe(entry)
+	local resolved = preResolved or self:ResolveRecipe(entry)
 	local rid = (resolved and resolved.spell) or entry.spell or entry.recipeId
 	if rid and C_TradeSkillUI and type(C_TradeSkillUI.GetRecipeInfo) == "function" then
 		local ok, info = pcall(C_TradeSkillUI.GetRecipeInfo, rid)
@@ -716,8 +761,56 @@ function CQ:GetCraftableCount(entry)
 	return avail or 0
 end
 
+local summaryCache = nil
+
+function CQ:InvalidateSummaryCache()
+	summaryCache = nil
+end
+
 function CQ:GetReagentSummary()
-	local q = self:NormalizeQueue()
+	local q = EnsureQueueDB()
+	local directMap = CQ.DirectDB and CQ.DirectDB() or nil
+	if #q == 0 and (not directMap or next(directMap) == nil) then
+		return {
+			recipes = {},
+			reagents = {},
+			stillToBuyCopper = 0,
+			totalProfitCopper = 0,
+			totalSpendCopper = 0,
+			direct = {},
+			_byItem = {},
+		}
+	end
+
+	local E = NS.Engine
+	local craftsRef = E and E.crafts or nil
+	local cdsRef = E and E.cooldowns or nil
+	local rawRef = NS.GetMarketData and NS.GetMarketData() or nil
+	local houseKey = NS.GetSelectedHouseKey and NS.GetSelectedHouseKey() or nil
+	-- Live scan version: UmbralScan stores the scan time in the active house's liveScan.ts
+	-- (US:GetLastScan()). The prices table reference is tracked too, so a new full scan that
+	-- replaces ls.prices is noticed even if ts is unchanged. (A partial merge into the same
+	-- prices table changes neither; UmbralScan:NotifyUpdated -> RefreshAll invalidates that.)
+	local US = NS.UmbralScan
+	local scanAt = (US and type(US.GetLastScan) == "function") and US:GetLastScan() or nil
+	local db = rawget(_G, "UmbralMarketDB") or NS.db
+	local ls = type(db) == "table" and db.liveScan or nil
+	local scanPricesRef = type(ls) == "table" and ls.prices or nil
+	-- Price source settings live in db.settings.priceSourceOrder / .priceSourceEnabled
+	-- (both tables are replaced whenever the setting changes).
+	local st = (type(NS.db) == "table" and type(NS.db.settings) == "table") and NS.db.settings
+		or (type(db) == "table" and db.settings or nil)
+	local priceOrderRef = type(st) == "table" and st.priceSourceOrder or nil
+	local priceEnabledRef = type(st) == "table" and st.priceSourceEnabled or nil
+	local tsmRef = rawget(_G, "TradeSkillMasterDB")
+	local sc = summaryCache
+	if sc and sc.q == q and sc.nQ == #q and sc.directMap == directMap
+		and sc.craftsRef == craftsRef and sc.cdsRef == cdsRef and sc.rawRef == rawRef
+		and sc.houseKey == houseKey and sc.scanAt == scanAt and sc.scanPricesRef == scanPricesRef
+		and sc.priceOrderRef == priceOrderRef and sc.priceEnabledRef == priceEnabledRef and sc.tsmRef == tsmRef then
+		return sc.value
+	end
+
 	local recipes = {}
 	local byMat = {}
 	local totalProfit = 0
@@ -725,6 +818,12 @@ function CQ:GetReagentSummary()
 	for _, entry in ipairs(q) do
 		local count = max(1, floor(tonumber(entry.count) or 1))
 		local r = self:ResolveRecipe(entry)
+		if r and r.resolved then
+			entry.recipeId = r.recipeId or entry.recipeId
+			entry.spell = r.spell or entry.spell
+			if r.name then entry.name = r.name end
+			if r.prof and r.prof ~= "Craft" then entry.prof = r.prof end
+		end
 		local matsCostOne = 0
 		local breakdown = {}
 		if r and r.mats then
@@ -779,7 +878,7 @@ function CQ:GetReagentSummary()
 			prof = entry.prof or (r and r.prof) or "Craft",
 			icon = entry.icon or (r and r.icon),
 			count = count,
-			craftable = self:GetCraftableCount(entry),
+			craftable = self:GetCraftableCount(entry, r),
 			profitOne = profitOne,
 			profitTotal = profitTotal,
 			spendTotal = matsCostOne * count,
@@ -831,14 +930,31 @@ function CQ:GetReagentSummary()
 
 	local totalSpend = 0
 	for _, r in ipairs(recipes) do totalSpend = totalSpend + (r.spendTotal or 0) end
-	return {
+	local result = {
 		recipes = recipes,
 		reagents = reagents,
 		stillToBuyCopper = stillToBuy,
 		totalProfitCopper = totalProfit,
 		totalSpendCopper = totalSpend,
 		direct = direct,
+		_byItem = byMat,
 	}
+	summaryCache = {
+		q = q,
+		nQ = #q,
+		directMap = directMap,
+		craftsRef = craftsRef,
+		cdsRef = cdsRef,
+		rawRef = rawRef,
+		houseKey = houseKey,
+		scanAt = scanAt,
+		scanPricesRef = scanPricesRef,
+		priceOrderRef = priceOrderRef,
+		priceEnabledRef = priceEnabledRef,
+		tsmRef = tsmRef,
+		value = result,
+	}
+	return result
 end
 
 -- ---------------------------------------------------------------------------
@@ -1327,6 +1443,7 @@ end
 -- C_TradeSkillUI.GetAllRecipeIDs and reused. Invalidated on TRADE_SKILL_SHOW /
 -- TRADE_SKILL_DATA_SOURCE_CHANGED, or on TRADE_SKILL_LIST_UPDATE when the recipe count changes.
 function CQ:InvalidateLiveRecipes()
+	self:InvalidateSummaryCache()
 	self.liveRecipeByName = nil
 	self.liveRecipeCount = nil
 end
@@ -2641,6 +2758,7 @@ function CQ:ApplyVisibility()
 end
 
 function CQ:RefreshAll()
+	self:InvalidateSummaryCache()
 	self:RefreshAHPanel()
 	self:RefreshProfPanel()
 	if self.RefreshMainQueue then self:RefreshMainQueue() end
@@ -2715,6 +2833,9 @@ if type(CreateFrame) == "function" then
 		"UNIT_SPELLCAST_SUCCEEDED",
 		"BAG_UPDATE",
 		"BAG_UPDATE_DELAYED",
+		"BANKFRAME_OPENED",
+		"PLAYERBANKSLOTS_CHANGED",
+		"MAIL_INBOX_UPDATE",
 		"TRADE_SKILL_LIST_UPDATE",
 		"TRADE_SKILL_DATA_SOURCE_CHANGED",
 		"COMMODITY_PURCHASE_SUCCEEDED",
@@ -2725,16 +2846,19 @@ if type(CreateFrame) == "function" then
 	end
 	ev:SetScript("OnEvent", function(_, event, arg1, arg2, arg3)
 		if event == "AUCTION_HOUSE_SHOW" then
+			CQ:InvalidateSummaryCache()
 			CQ:InstallPurchaseHooks()
 			CQ.ahHidden = false
 			CQ:CreateAHToggle()
 			CQ:CreateAHPanel()
 			CQ:RefreshAHPanel()
+			if CQ.UpdateBuyWarning then CQ:UpdateBuyWarning() end
 			if C_Timer and C_Timer.After then
 				C_Timer.After(0, function() CQ:PlaceAHToggle() end)
 			end
 		elseif event == "AUCTION_HOUSE_CLOSED" then
 			if CQ.ahFrame then CQ.ahFrame:Hide() end
+			if CQ.StopBuyWarningTicker then CQ:StopBuyWarningTicker() end
 		elseif event == "COMMODITY_SEARCH_RESULTS_UPDATED" or event == "ITEM_SEARCH_RESULTS_UPDATED"
 			or event == "COMMODITY_SEARCH_RESULTS_RECEIVED" or event == "COMMODITY_PRICE_UPDATED" then
 			CQ:TryApplyPrefill(arg1)
@@ -2764,7 +2888,10 @@ if type(CreateFrame) == "function" then
 				CQ:CommitPendingPurchase(pb)
 			end
 			CQ:ScheduleBagRefresh()
-		elseif event == "BAG_UPDATE" or event == "BAG_UPDATE_DELAYED" then
+		elseif event == "BAG_UPDATE" or event == "BAG_UPDATE_DELAYED"
+			or event == "BANKFRAME_OPENED" or event == "PLAYERBANKSLOTS_CHANGED"
+			or event == "MAIL_INBOX_UPDATE" then
+			CQ:InvalidateSummaryCache()
 			CQ:ScheduleBagRefresh()
 		elseif event == "TRADE_SKILL_SHOW" then
 			CQ:InvalidateLiveRecipes()
@@ -3424,6 +3551,7 @@ end
 -- Returns matches, pending. pending = true when the merchant list is not readable yet
 -- (no items yet, or item ids / info still loading), so a retry is worthwhile.
 function CQ:GetVendorMatches()
+	self:InvalidateSummaryCache()
 	local fns = MerchantFns()
 	local hasInfo = type(fns.cinfo) == "function" or type(fns.info) == "function"
 	if not (type(fns.num) == "function" and hasInfo) then return {}, false end
@@ -4538,12 +4666,38 @@ end
 function CQ:GetShoppingListEntry(itemID)
 	itemID = tonumber(itemID)
 	if not itemID then return nil end
+	local q = EnsureQueueDB()
+	local directMap = CQ.DirectDB and CQ.DirectDB() or nil
+	if #q == 0 and (not directMap or next(directMap) == nil) then return nil end
 	local sum = self:GetReagentSummary()
-	if #sum.recipes == 0 and #(sum.direct or {}) == 0 then return nil end
+	if sum._byItem then return sum._byItem[itemID] end
 	for _, m in ipairs(sum.reagents) do
 		if m.itemID == itemID then return m end
 	end
 	return nil
+end
+
+local function FrameIsVisible(f)
+	if not f then return false end
+	if type(f.IsVisible) == "function" then
+		local ok, v = pcall(f.IsVisible, f)
+		if ok then return v and true or false end
+	end
+	if type(f.IsShown) == "function" then
+		local ok, v = pcall(f.IsShown, f)
+		if ok then return v and true or false end
+	end
+	return false
+end
+
+local function IsCommodityBuyVisible()
+	local ah = rawget(_G, "AuctionHouseFrame")
+	if not FrameIsVisible(ah) then return false, ah, nil, nil end
+	local cbf = ah.CommoditiesBuyFrame
+	if not FrameIsVisible(cbf) then return false, ah, cbf, nil end
+	local bd = cbf.BuyDisplay
+	if not FrameIsVisible(bd) then return false, ah, cbf, bd end
+	return true, ah, cbf, bd
 end
 
 local function ReadMoneyAmount(frame)
@@ -4628,15 +4782,34 @@ function CQ:EnsureBuyWarningUI()
 			pcall(dlg.HookScript, dlg, "OnHide", function() SetWarnShown(CQ.buyDlgWarnFs, false) end)
 		end
 	end
+	if not self.buyWarnAHHooked then
+		self.buyWarnAHHooked = true
+		if ah.HookScript then
+			pcall(ah.HookScript, ah, "OnHide", function() CQ:StopBuyWarningTicker() end)
+		end
+		if cbf.HookScript then
+			pcall(cbf.HookScript, cbf, "OnHide", function() CQ:StopBuyWarningTicker() end)
+			pcall(cbf.HookScript, cbf, "OnShow", function() CQ:UpdateBuyWarning() end)
+		end
+		if bd.HookScript then
+			pcall(bd.HookScript, bd, "OnHide", function() CQ:StopBuyWarningTicker() end)
+			pcall(bd.HookScript, bd, "OnShow", function() CQ:UpdateBuyWarning() end)
+		end
+	end
 	if not self.buyWarnTicker then
-		-- Poll while the buy page is visible so manual quantity edits update the warning too.
+		-- Poll ONLY while AuctionHouseFrame and the commodity buy display are actually visible,
+		-- so manual quantity edits update the warning with 0 per-frame work away from the AH.
 		local ticker = CreateFrame("Frame")
+		ticker:Hide()
 		local acc = 0
 		ticker:SetScript("OnUpdate", function(_, elapsed)
 			acc = acc + (elapsed or 0)
 			if acc < 0.15 then return end
 			acc = 0
-			if bd.IsShown and not bd:IsShown() then return end
+			if not IsCommodityBuyVisible() then
+				CQ:StopBuyWarningTicker()
+				return
+			end
 			CQ:UpdateBuyWarning()
 		end)
 		self.buyWarnTicker = ticker
@@ -4644,12 +4817,25 @@ function CQ:EnsureBuyWarningUI()
 	return self.buyWarnFs
 end
 
+function CQ:StopBuyWarningTicker()
+	if self.buyWarnTicker and self.buyWarnTicker.Hide then
+		self.buyWarnTicker:Hide()
+	end
+	SetWarnShown(self.buyWarnFs, false)
+	SetWarnShown(self.buyDlgWarnFs, false)
+	self.lastBuyWarning = nil
+end
+
 function CQ:UpdateBuyWarning()
-	local ah = rawget(_G, "AuctionHouseFrame")
-	local cbf = ah and ah.CommoditiesBuyFrame
-	local bd = cbf and cbf.BuyDisplay
-	if not bd then return nil end
+	local vis, ah, cbf, bd = IsCommodityBuyVisible()
+	if not vis then
+		self:StopBuyWarningTicker()
+		return nil
+	end
 	self:EnsureBuyWarningUI()
+	if self.buyWarnTicker and self.buyWarnTicker.Show then
+		self.buyWarnTicker:Show()
+	end
 	local fs = self.buyWarnFs
 	local dfs = self.buyDlgWarnFs
 
@@ -4658,8 +4844,6 @@ function CQ:UpdateBuyWarning()
 		SetWarnShown(dfs, false)
 		self.lastBuyWarning = nil
 	end
-
-	if (bd.IsShown and not bd:IsShown()) or (cbf.IsShown and not cbf:IsShown()) then hideAll(); return nil end
 	local itemID = nil
 	if type(bd.GetItemID) == "function" then
 		local ok, id = pcall(bd.GetItemID, bd)

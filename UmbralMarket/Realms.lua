@@ -772,6 +772,12 @@ function NS.SwitchHouse(region, set, faction, opts)
 	if _decodedKey ~= info.key then
 		NS.InvalidateDecodedHouse()
 	end
+	if NS.InvalidateTSMRealmCache then
+		NS.InvalidateTSMRealmCache()
+	end
+	if NS.CraftQueue and NS.CraftQueue.InvalidateSummaryCache then
+		NS.CraftQueue:InvalidateSummaryCache()
+	end
 
 	if NS.Engine and NS.Engine.Build then
 		NS.Engine:Build()

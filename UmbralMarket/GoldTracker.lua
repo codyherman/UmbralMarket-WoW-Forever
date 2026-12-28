@@ -343,8 +343,12 @@ local function ComputeTSMSignature(tsm, realm, faction)
 	return table.concat(parts, ":")
 end
 
+GT.TSM_SIG_THROTTLE_SEC = 3.0
+
 function GT:InvalidateCache()
 	cache.dirty = true
+	cache.lastCheckAt = 0
+	if NS.InvalidateTSMRealmCache then NS.InvalidateTSMRealmCache() end
 end
 
 function GT:ResolveItem(itemID, fallbackName)
@@ -592,12 +596,24 @@ end
 function GT:EnsureLoaded()
 	local tsm = rawget(_G, "TradeSkillMasterDB")
 	local realm, faction = DetectRealmAndFaction(tsm)
+	local now = (type(GetTime) == "function" and GetTime()) or nil
+	local throttle = GT.TSM_SIG_THROTTLE_SEC or 3.0
+	if not cache.dirty and cache.loaded and cache.tsm == tsm
+		and cache.realm == realm and cache.faction == faction
+		and now and cache.lastCheckAt and now >= cache.lastCheckAt
+		and (now - cache.lastCheckAt) < throttle then
+		return
+	end
 	local sig = ComputeTSMSignature(tsm, realm, faction)
-	if not cache.dirty and cache.sig == sig and cache.realm == realm and cache.faction == faction then
+	cache.lastCheckAt = now or 0
+	if not cache.dirty and cache.loaded and cache.tsm == tsm
+		and cache.sig == sig and cache.realm == realm and cache.faction == faction then
 		return
 	end
 
 	cache.dirty = false
+	cache.loaded = true
+	cache.tsm = tsm
 	statsGen = statsGen + 1
 	cache.sig = sig
 	cache.realm = realm
