@@ -1,86 +1,67 @@
-# UmbralMarket for WoW Forever
+# Tradewind (WoW Forever)
 
-**UmbralMarket** is an in-game Auction House market tracker addon for **WoW Forever** (US Roleplay PvP - Alliance), plus a small Windows PowerShell script that refreshes its market data every hour.
+**Tradewind** (internal addon folder: `UmbralMarket`) is an unofficial World of Warcraft (WoW Forever, Interface `16001`) Auction House market dashboard, crafting profit analyzer, and gold tracker supporting **all 16 US & EU WoW Forever auction houses**.
 
-Market data comes from [Umbral Market](https://umbralmarket.com/forever) and is written to `UmbralMarket\Data\UmbralData.lua` by the updater script. Open the addon in game with `/um` (or `/umbral`), or click its minimap button.
+## Where to get it
 
-## Features (v1.0.1)
+- **CurseForge download** ([curseforge.com/wow/addons/umbral-market](https://www.curseforge.com/wow/addons/umbral-market)): includes the bundled price history for all 16 auction houses (`UmbralMarket\Data\UmbralMultiData.lua`, full daily history), so Tradewind works out of the box for every house.
+- **This GitHub repository:** contains the addon code only, with **no bundled price data** (there is no `Data/` folder here). A GitHub copy gets live prices for your selected auction house from the optional prices-only updater below, which writes `UmbralMarket\Data\UmbralData.lua`. Without the updater, a GitHub copy has no price data at all, so the market overview, charts, favorites, raid, and crafts lists stay empty until the updater writes its first snapshot. Live in-game `Tradewind Scan` scans and TradeSkillMaster (TSM) / Auctionator prices only reprice items that are already in a snapshot; they do not fill in the item list on their own. If you switch to a different auction house on a GitHub copy, the saved snapshot for the previous house is not shown for the new house; the lists stay empty until the next updater run writes the newly selected house.
 
-### Market Grid
-- Highlight tiles for Biggest Market, Best Cooldown, Cheap Today, Goin' Up, and Selling Out.
-- Filter buttons (All Markets, Cheap Today, Goin' Up, Top Earners, Selling Out), category buttons, and a search box.
-- A sortable table with resizable columns: #, Item, Price Now, vs Week Mark, 7-Day Trend (sparkline), Gold / Day, Sold / Day, Sale %, and Stock / Flag.
-- **Customizable columns:** drag any column header left or right to move it (a gold line shows where it will land; a normal click still sorts). Use the **Columns** button on the filter bar, or right-click any column header, to show or hide columns and move them with the < > buttons. **Item** can be moved but is always shown. **Reset Default** puts the columns back. Your column order and choices are saved between sessions.
-- Clicking a top summary card jumps straight to that item: it clears the category, search, and Favorites-only filters, switches to the matching view, selects the item, scrolls to its row, and shows it in the detail pane. The Best Cooldown card opens the Cooldowns & Crafts tab at that recipe.
-- The detail pane under the table shows a clean 2 x 3 stat grid: Price Now (with % vs the 7-day average), 7-Day Avg, Sold / Day, Gold / Day, AH Stock, and the low-high range for the selected chart period.
-- **Hover any column header** for a short tooltip explaining what that column means.
-- Click a row to open its price history chart in the detail pane below (24h / 3d / 7d / 30d / 1y). Click it again to deselect.
+## Features
 
-### Favorites
-- Click the **star** on any row, or the star next to the item name in the detail pane, to pin or unpin an item.
-- The **Favorites (n)** button on the filter bar shows only your pinned items. It still respects search, category, and sorting.
-- Favorites are saved between sessions.
-
-### Cooldowns & Crafts
-- Its own tab, split into **Cooldowns** and **Crafts (repeatable)** sections and grouped by **profession**.
-- Profession buttons (only professions that have recipes) plus Cooldowns / Crafts filters and search.
-- Columns: Profession, Cooldown (Daily, 48h, ...), Mats (AH), Sell Price, Profit after the 5% AH cut, Margin, Profit / Day, and Sold / Day. Hover a column header for an explanation.
-- The detail pane lists each recipe's reagents with their Auction House prices. Hover a reagent icon for its item tooltip, and Shift-click to link it in chat.
-- The Best Cooldown tile on the Market Grid and `/um cd` open this tab.
-
-### Colors
-- Price movement uses stock-ticker colors: **up / positive change = green**, **down / negative change = red**. This applies to % changes, badges, sparklines, charts, trend tags, highlight tiles, and the Bubble Chart.
-
-### Bubble Chart
-- A scatter chart of % vs the 7-day week mark (X) against Gold / Day (Y). Bubble size is Sold / Day. Click a bubble to inspect it in the Market Grid.
-
-### Raid Guide
-- Raid consumable calculator with the cheapest alternative picked automatically, plus 10/20/40-man raid split totals.
-
-### Look and commands
-- BetterBags-style Classic gold frame. The window can be resized and moved, and columns can be resized.
-- Commands: `/um` (toggle), `/um cheap | dear | low | cd | crafts | favorites | bubble | raid | reset`, `/um reset` resets the layout.
+- **All 16 WoW Forever Auction Houses (US & EU):** Supports PvP, PvE, Roleplay, and Roleplay PvP realms for both Alliance and Horde, with a per-character Realm Picker (`/tradewind realm` or Settings -> Change Realm).
+- **Full Price History:** The CurseForge download ships full daily price history for all 16 auction houses in a compact format, decoded only for your active house.
+- **Player Gold Dashboard:** Net worth trend chart, earnings/spending summary, and mailbox/AH activity feed (scoped per realm and faction; reads TSM4 history automatically when installed or tracks natively standalone).
+- **Market Overview & Bubble Chart:** 7-day week-mark dips & spikes, biggest markets by gold/day, selling-out alerts, and interactive price/volume sparklines (24h, 3d, 7d, 30d, 1y).
+- **Cooldowns & Crafts + Profession Overlay:** Craft profit rankings weighing sell rate (sold/day) alongside profit margin, Craft Queue with shopping lists, vendor-buy prompts, and live AH scan overlay (`Tradewind Scan`, with neutral Blackwater AH protection).
+- **Automatic Stale Fallback:** When snapshot data is older than 6 hours, Tradewind automatically falls back to live `Tradewind Scan`, TradeSkillMaster (TSM), or Auctionator prices and labels the active source.
+- **Slash Commands:** `/tradewind` or `/um` (toggle window), `/tradewind dash`, `/tradewind crafts`, `/tradewind raid`, `/tradewind realm`, `/tradewind reset`.
 
 ## Contents
 
 | File | Purpose |
 | --- | --- |
-| `UmbralMarket/` | The addon folder (`.toc` + Lua files). `Data/UmbralData.lua` is created by the updater on its first run. |
-| `update_umbral_data.ps1` | Hourly data updater with a built-in GitHub auto-updater. |
-| `version.txt` | Current release version, used by the auto-updater. |
+| `UmbralMarket/` | The addon folder (`.toc`, Lua files, and `LICENSE`). No price data is included here. |
+| `update_tradewind_prices.ps1` | Optional Windows PowerShell 5.1 prices-only updater. |
+| `version.txt` | Current release version. |
+| `LICENSE` | All Rights Reserved license. |
+| `CHANGELOG.md` | Release notes. |
 
-## Quick setup
+## Optional Live Price Updater (External Program Notice)
+
+`update_tradewind_prices.ps1` is an optional standalone Windows PowerShell 5.1 script. It reads your selected auction house from the addon's SavedVariables (`WTF\Account\<account>\SavedVariables\UmbralMarket.lua`), downloads that house's public JSON price snapshot from Umbral Market, and writes **only** `UmbralMarket\Data\UmbralData.lua`.
+
+- **Prices only:** It never modifies addon code, never overwrites `Data\UmbralMultiData.lua`, and never updates itself. Addon updates come only from CurseForge or a manual download.
+- **Disclaimer:** `update_tradewind_prices.ps1` is an optional external script provided as-is with no warranty. It is plain text; review it before running it.
+
+### Updater setup (Windows)
 
 1. Copy the `UmbralMarket` folder into your WoW Forever AddOns folder:
    `C:\Program Files (x86)\World of Warcraft\_forever_\Interface\AddOns\UmbralMarket`
-2. Put `update_umbral_data.ps1` and `version.txt` together in a folder of your choice (for example `C:\Users\<you>\UmbralMarketUpdater\`).
-3. Run it once to download the first market data:
+2. Put `update_tradewind_prices.ps1` in a folder of your choice, for example `%LOCALAPPDATA%\TradewindUpdater\`. Wherever you keep the script, it stores its own small state files (last sync time and hourly history) in `%LOCALAPPDATA%\TradewindUpdater\`.
+3. Log in to WoW Forever once and `/reload` or log out, so the addon saves your selected auction house. Then run the updater once to download the first prices:
    ```powershell
-   powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\Users\<you>\UmbralMarketUpdater\update_umbral_data.ps1" -Force
+   powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\TradewindUpdater\update_tradewind_prices.ps1" -Force
    ```
-4. Schedule it hourly with Task Scheduler (runs hidden):
+4. Schedule it hourly so it runs hidden, without a flashing console window:
    ```powershell
-   schtasks /Create /TN "UmbralMarketUpdater" /SC HOURLY /F /TR "powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File \"C:\Users\<you>\UmbralMarketUpdater\update_umbral_data.ps1\""
+   $script = "$env:LOCALAPPDATA\TradewindUpdater\update_tradewind_prices.ps1"
+   $action = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\conhost.exe" -Argument "--headless powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$script`"" -WorkingDirectory "$env:LOCALAPPDATA\TradewindUpdater"
+   $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Hours 1)
+   Register-ScheduledTask -TaskName "TradewindPriceUpdater" -Action $action -Trigger $trigger -Force
    ```
-5. In game, enable **UmbralMarket** in the AddOns list and `/reload` after each data refresh to see new prices.
+5. In game, enable **Tradewind** in the AddOns list and `/reload` after a price refresh to see new prices.
 
-If your addon lives somewhere other than the default path, pass `-AddonDir "<path to AddOns\UmbralMarket>"`.
+If your addon lives somewhere other than the default path, add `-AddonDir "<path to AddOns\UmbralMarket>"` to the command in step 3, and add the same `-AddonDir` argument inside the scheduled task arguments in step 4.
 
-## Auto-updates
+## Credits & Attribution
 
-Each time `update_umbral_data.ps1` runs, it first checks this repository for a newer release:
+- **Data by Umbral Market** — [umbralmarket.com/forever](https://umbralmarket.com/forever)
+- **Pricing data from TradeSkillMaster** — [tradeskillmaster.com](https://tradeskillmaster.com)
+- Tradewind is an **unofficial** WoW Forever addon and is not affiliated with or endorsed by Blizzard Entertainment, Umbral Market, or TradeSkillMaster.
 
-1. It downloads `version.txt` from the `main` branch and compares it with the installed `version.txt`.
-2. If the versions differ, it downloads the latest `main` branch zip from GitHub.
-3. It checks that the download is a real zip, extracts it, and copies the new `UmbralMarket` addon files into your AddOns folder.
-4. It replaces the installed `update_umbral_data.ps1` with the new version and writes the new version number to `version.txt`.
+## License
 
-`Data\UmbralData.lua` (your live market data) and your SavedVariables are **never** overwritten or deleted by an update.
+Copyright (c) 2026 `charmonic_`. **All Rights Reserved.**
 
-If GitHub is unreachable or returns something unexpected, the update is skipped with a warning and the hourly market data refresh still runs. Automatic addon updates are always enabled.
-
-## Releasing a new version
-
-Update the addon files, bump `version.txt` (for example `1.0.2`) and the `## Version:` line in `UmbralMarket.toc`, then push to `main`. Installed copies pick up the change on their next hourly run.
-
-Data by Umbral Market (https://umbralmarket.com/forever).
+See `LICENSE` for full terms. Provided "as-is" with no warranty. Third-party pricing data remains subject to its respective providers' terms.

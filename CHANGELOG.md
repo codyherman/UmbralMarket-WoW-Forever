@@ -2,6 +2,23 @@
 
 All notable changes to **UmbralMarket** are documented here.
 
+## [1.2.0] - 2026-12-27
+### Added
+- **All 16 WoW Forever auction houses:** Tradewind now supports every US & EU realm type (PvP, PvE, Roleplay, and Roleplay PvP) for both Alliance and Horde, with a per-character **Realm Picker** (`/tradewind realm` or **Settings -> Change Realm**). New characters default to their own region, faction, and realm type.
+- **Full price history for all 16 houses:** the CurseForge download bundles the full daily price history for every house in a compact `Data\UmbralMultiData.lua`, decoded only for your active house. This GitHub copy ships no bundled price data; the optional updater supplies live prices for your selected house.
+- **Credits in Settings:** visible **Data by Umbral Market** and **Pricing data from TradeSkillMaster** credits, and the addon is marked unofficial.
+- **`LICENSE`:** All Rights Reserved, copyright 2026 `charmonic_`, with an as-is / no-warranty disclaimer and a third-party data notice.
+### Changed
+- **Renamed to Tradewind:** the player-facing title, window, tooltips, minimap tooltip, chat messages, and settings labels now say **Tradewind**. The internal folder `UmbralMarket` and saved data (`UmbralMarketDB`) are unchanged, so existing settings carry over. `/tradewind` is added alongside `/um` and `/umbral`.
+- **Lower memory use:** chart history is decoded only when needed and saved hourly snapshots are trimmed to 72 hours.
+- **Stale snapshot fallback:** when snapshot data is older than 6 hours, Tradewind falls back to live `Tradewind Scan`, TSM, or Auctionator prices across Overview, Bubble, Charts, and the profession overlay.
+- **Public updater is prices-only:** the public updater is now `update_tradewind_prices.ps1` (the old `update_umbral_data.ps1` is no longer in this repository). It refreshes only `Data\UmbralData.lua` for your selected auction house and never changes addon code, `Data\UmbralMultiData.lua`, or itself. It adds WoW Forever AddOns auto-detection, gzip downloads, and HTTP 429 backoff.
+### Fixed
+- **Scroll bar error:** Opening the Tradewind window no longer throws `Blizzard_SharedXML/SecureScrollTemplates.lua:24: attempt to call a nil value`. The scroll bar handler is attached before the scroll position is set.
+- **Cross-house isolation:** gold history is kept per realm and faction, and live scans and hourly snapshots are kept per auction house, with automatic migration of older saved data.
+- **Neutral auction houses:** scans at the neutral Blackwater Auction House (Booty Bay, Gadgetzan, Everlook) no longer overwrite faction house prices, and partial or stopped scans no longer wipe a recent full scan.
+- **TSM gold and inventory detection on WoW Forever:** Tradewind now resolves your character's realm ruleset and full character name when the client reports an empty or internal realm name, so TSM gold history, tooltip inventory counts, and first-launch realm defaults work reliably even with multiple realms in TSM.
+
 ## [1.1.4] - 2026-12-27
 ### Added
 - **Sell rate in the profession window:** a **Sell rate** line under **Profit** on the recipe detail pane, e.g. `Sell rate: 49% (128/day)`, shown when the item has sale data.
