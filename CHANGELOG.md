@@ -2,6 +2,10 @@
 
 All notable changes to **UmbralMarket** are documented here.
 
+## [1.2.1] - 2026-12-27
+### Changed
+- **Website link:** the addon's website link (`X-Website`) now points to the Tradewind CurseForge page (https://www.curseforge.com/wow/addons/tradewind).
+
 ## [1.2.0] - 2026-12-27
 ### Added
 - **All 16 WoW Forever auction houses:** Tradewind now supports every US & EU realm type (PvP, PvE, Roleplay, and Roleplay PvP) for both Alliance and Horde, with a per-character **Realm Picker** (`/tradewind realm` or **Settings -> Change Realm**). New characters default to their own region, faction, and realm type.
