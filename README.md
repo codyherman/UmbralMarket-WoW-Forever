@@ -4,7 +4,7 @@
 
 ## Where to get it
 
-- **CurseForge download** ([curseforge.com/wow/addons/umbral-market](https://www.curseforge.com/wow/addons/umbral-market)): includes the bundled price history for all 16 auction houses (`UmbralMarket\Data\UmbralMultiData.lua`, full daily history), so Tradewind works out of the box for every house.
+- **CurseForge download** ([curseforge.com/wow/addons/tradewind](https://www.curseforge.com/wow/addons/tradewind)): includes the bundled price history for all 16 auction houses (`UmbralMarket\Data\UmbralMultiData.lua`, full daily history), so Tradewind works out of the box for every house.
 - **This GitHub repository:** contains the addon code only, with **no bundled price data** (there is no `Data/` folder here). A GitHub copy gets live prices for your selected auction house from the optional prices-only updater below, which writes `UmbralMarket\Data\UmbralData.lua`. Without the updater, a GitHub copy has no price data at all, so the market overview, charts, favorites, raid, and crafts lists stay empty until the updater writes its first snapshot. Live in-game `Tradewind Scan` scans and TradeSkillMaster (TSM) / Auctionator prices only reprice items that are already in a snapshot; they do not fill in the item list on their own. If you switch to a different auction house on a GitHub copy, the saved snapshot for the previous house is not shown for the new house; the lists stay empty until the next updater run writes the newly selected house.
 
 ## Features
