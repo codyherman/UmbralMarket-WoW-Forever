@@ -2,6 +2,16 @@
 
 All notable changes to **UmbralMarket** are documented here.
 
+## [1.2.3] - 2026-12-30
+### Added
+- **Alt mats mailing:** when you open the bank on a different character that holds reagents your Craft Queue still needs, a prompt lists the item, quantity, and recipient, and one click moves those mats from the bank into your bags. At the mailbox a second prompt fills the outgoing mail with the attachments and recipient; you always click **Send** yourself, and nothing is ever sent automatically. Queued crafts remember which character queued them.
+- **Alt inventory settings:** new **Include alts (count alts in inventory totals)** and **Prompt alts to mail mats for queued crafts** options in **Settings**. Turning off **Include alts** counts only this character's own bags, bank, mail, and auctions in item tooltips.
+- **`/tradewind assignqueue`:** assigns queued crafts saved before owners were recorded to the current character.
+### Fixed
+- **Slowdown while playing:** known-recipe scans do less repeated work and are coalesced on spell and skill changes, the default auction house lookup is cached briefly, the Gold Dashboard no longer fully reloads on every money, mail, or Auction House event when it is not visible, and Craft Queue updates skip recipe lookups when the queue is empty or the entry already names its spell.
+- **Live craftable counts:** the craftable amounts on the profession window list (for example `Elixir [20]`) now update while crafting and when your bags change, instead of staying at the values from when the rows were built.
+- **Raid Guide layout:** rows, labels, and buttons in the Raid Guide now fit the window at every size, with long labels shrunk or shortened and shown in full on hover. An invalid saved window size is repaired automatically, while valid sizes you chose are kept.
+
 ## [1.2.2] - 2026-12-28
 ### Fixed
 - **Post-Auction House FPS drop:** the commodity buy-warning poller no longer keeps running after closing the Auction House from a commodity buy page.

@@ -168,7 +168,7 @@ if (-not $Force -and (Test-Path $StampFile) -and (Test-Path $OutFile)) {
 
 $Serializer = New-Object System.Web.Script.Serialization.JavaScriptSerializer
 $Serializer.MaxJsonLength = 67108864
-$UA = 'Tradewind-Updater/1.2.2 (WoW Forever; prices-only)'
+$UA = 'Tradewind-Updater/1.2.3 (WoW Forever; prices-only)'
 
 function Get-UmbralJson {
     param([string]$Url)
