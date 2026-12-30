@@ -26,6 +26,7 @@ function UI:Create()
 
 	local f = T.CreateFrame("Frame", "UmbralMarketFrame", UIParent)
 	self.frame = f
+	if NS.NormalizeSavedLayout and NS.db then NS.NormalizeSavedLayout() end
 	local sz = NS.db and NS.db.windowSize
 	local w, h, maxW, maxH = ClampSize(sz and sz[1], sz and sz[2])
 	f:SetSize(w, h)

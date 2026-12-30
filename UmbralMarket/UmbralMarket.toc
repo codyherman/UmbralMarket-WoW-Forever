@@ -2,7 +2,7 @@
 ## Title: |cfff3c95fTradewind|r
 ## Notes: Unofficial WoW Forever Auction House market dashboard for all US & EU realm types (PvP, PvE, Roleplay, Roleplay PvP; Alliance & Horde): Player Gold dashboard, 7-day week-mark dips & spikes, bubble scatter chart, selling-out alerts, cooldown profits, and raid consumable calculator. Data by Umbral Market (umbralmarket.com/forever).
 ## Author: charmonic_
-## Version: 1.2.2
+## Version: 1.2.3
 ## IconTexture: Interface\Icons\INV_Misc_Coin_02
 ## SavedVariables: UmbralMarketDB
 ## OptionalDeps: TradeSkillMaster
@@ -27,6 +27,7 @@ FavoritesTab.lua
 ItemTooltip.lua
 UmbralScan.lua
 CraftQueue.lua
+AltMail.lua
 ProfessionOverlay.lua
 SettingsTab.lua
 UI.lua

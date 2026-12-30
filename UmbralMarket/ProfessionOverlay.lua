@@ -414,6 +414,7 @@ function PO:ScheduleListRefresh()
 			local sig = SourceSig(dp)
 			if sig and PO.sourceSig == sig and PO.displayRows and PO.cachedTree then
 				-- Same recipes / categories as the last build: only reagent counts changed.
+				PO:UpdateCraftableCounts()
 				PO:UpdateSelection()
 				return
 			end
@@ -1090,6 +1091,41 @@ function PO:NativeSelection()
 	end)
 end
 
+-- Craftable amounts ("Elixir [20]") on the visible rows. Blizzard's row template only reads them when
+-- a row is built, and this list keeps its rows while crafting, so they are re-read here.
+function PO:UpdateCraftableCounts()
+	local f = self.overlay
+	if not (f and self.native and self.nativeBox and type(self.nativeBox.ForEachFrame) == "function") then return end
+	-- IsVisible, not IsShown: the overlay stays "shown" after the profession window closes.
+	if type(f.IsVisible) == "function" and not f:IsVisible() then return end
+	pcall(self.nativeBox.ForEachFrame, self.nativeBox, function(frame)
+		local node = type(frame.GetElementData) == "function" and frame:GetElementData() or nil
+		local data = node and NodeDataOf(node)
+		if data and data.recipeInfo and type(frame.SetCraftableCount) == "function" then
+			pcall(frame.SetCraftableCount, frame, false)
+		end
+	end)
+end
+
+PO.COUNT_REFRESH_COALESCE_SEC = 0.15
+
+-- One cheap count refresh per burst of bag / recipe events. Runs mid-cast too, so the numbers follow
+-- a "Create All" run potion by potion. Never rebuilds or re-sorts the list.
+function PO:ScheduleCountRefresh()
+	local f = self.overlay
+	if not (f and self.native) or self.countRefreshPending then return end
+	if type(f.IsVisible) == "function" and not f:IsVisible() then return end
+	if C_Timer and type(C_Timer.After) == "function" then
+		self.countRefreshPending = true
+		C_Timer.After(PO.COUNT_REFRESH_COALESCE_SEC, function()
+			PO.countRefreshPending = false
+			PO:UpdateCraftableCounts()
+		end)
+	else
+		self:UpdateCraftableCounts()
+	end
+end
+
 function PO:NativeUpdateRows()
 	if not (self.native and self.nativeBox and type(self.nativeBox.ForEachFrame) == "function") then return end
 	pcall(self.nativeBox.ForEachFrame, self.nativeBox, function(frame)
@@ -1109,6 +1145,7 @@ function PO:PopulateNative()
 	local sig = TreeSig(self.filteredTree)
 	if sig == self.nativeSig then
 		self:NativeUpdateRows()
+		self:UpdateCraftableCounts()
 		return
 	end
 	local dp = CreateTreeDataProvider()
@@ -1879,7 +1916,8 @@ end
 
 if type(CreateFrame) == "function" then
 	local ev = CreateFrame("Frame")
-	for _, e in ipairs({ "ADDON_LOADED", "PLAYER_LOGIN", "TRADE_SKILL_SHOW", "TRAINER_SHOW", "TRAINER_UPDATE" }) do
+	for _, e in ipairs({ "ADDON_LOADED", "PLAYER_LOGIN", "TRADE_SKILL_SHOW", "TRAINER_SHOW", "TRAINER_UPDATE",
+		"BAG_UPDATE_DELAYED", "TRADE_SKILL_LIST_UPDATE" }) do
 		pcall(ev.RegisterEvent, ev, e)
 	end
 	ev:SetScript("OnEvent", function(_, event, arg1)
@@ -1891,6 +1929,8 @@ if type(CreateFrame) == "function" then
 			PO:SetupProfession(); PO:SetupTrainer(); PO:InstallTrainerTooltip()
 		elseif event == "TRADE_SKILL_SHOW" then
 			PO:Invalidate(); PO:SetupProfession(); PO:RefreshProfession()
+		elseif event == "BAG_UPDATE_DELAYED" or event == "TRADE_SKILL_LIST_UPDATE" then
+			PO:ScheduleCountRefresh()
 		elseif event == "TRAINER_SHOW" or event == "TRAINER_UPDATE" then
 			PO:Invalidate(); PO:SetupTrainer(); PO:InstallTrainerTooltip(); PO:RefreshTrainer()
 		end

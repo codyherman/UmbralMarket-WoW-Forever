@@ -1953,10 +1953,14 @@ if type(CreateFrame) == "function" then
 	evf:SetScript("OnEvent", function(_, event)
 		pcall(function()
 			GT:RecordSnapshot()
-			-- load (and seed from TSM) at login even if the Dashboard is never opened
 			GT:InvalidateCache()
-			GT:EnsureLoaded()
-			if NS.DashboardTab and NS.DashboardTab.frame and NS.DashboardTab.frame:IsShown() then
+			local dashShown = NS.DashboardTab and NS.DashboardTab.frame and NS.DashboardTab.frame:IsVisible()
+			-- Load (and seed from TSM) once at login even if the Dashboard is never opened;
+			-- on money/mail/AH events, defer full reload until the Dashboard or tooltip needs it.
+			if event == "PLAYER_LOGIN" or dashShown then
+				GT:EnsureLoaded()
+			end
+			if dashShown then
 				NS.DashboardTab:Refresh()
 			end
 		end)

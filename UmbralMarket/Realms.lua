@@ -171,7 +171,27 @@ function NS.GetCharacterRealmInfo()
 end
 
 function NS.GetRealmCharKey()
-	return NS.GetCharacterRealmInfo().charKey
+	if type(UnitGUID) == "function" then
+		local ok, g = pcall(UnitGUID, "player")
+		if ok and type(g) == "string" and g ~= "" then return g end
+	end
+	local name, realm, faction
+	if type(UnitName) == "function" then
+		local ok, n = pcall(UnitName, "player")
+		if ok and type(n) == "string" and n ~= "" and n ~= "Unknown" then name = n end
+	end
+	if type(GetRealmName) == "function" then
+		local ok, r = pcall(GetRealmName)
+		if ok and type(r) == "string" and r ~= "" then realm = r end
+	end
+	if type(UnitFactionGroup) == "function" then
+		local ok, f = pcall(UnitFactionGroup, "player")
+		if ok and type(f) == "string" and f ~= "" then faction = NormFaction(f) end
+	end
+	if realm or name then
+		return (realm or "UnknownRealm") .. "::" .. (name or "UnknownChar") .. "::" .. (faction or "unknown")
+	end
+	return "__default__"
 end
 
 -- Auto-detect region, faction, and (when reliably named) realm type from WoW client APIs.
@@ -337,6 +357,24 @@ function NS.GetInitialPickerDefaults()
 	})
 end
 
+local _defHouseInfo, _defHouseDb, _defHouseChar, _defHouseLive, _defHouseLiveMeta, _defHouseOther, _defHouseLegacy
+local _defHouseReg, _defHouseFac, _defHouseRealm, _defHouseHasData, _defHouseAt
+
+local function ClearDefaultHouseCache()
+	_defHouseInfo = nil
+	_defHouseDb = nil
+	_defHouseChar = nil
+	_defHouseLive = nil
+	_defHouseLiveMeta = nil
+	_defHouseOther = nil
+	_defHouseLegacy = nil
+	_defHouseReg = nil
+	_defHouseFac = nil
+	_defHouseRealm = nil
+	_defHouseHasData = nil
+	_defHouseAt = nil
+end
+
 function NS.GetSelectedHouse()
 	local db = NS.db or rawget(_G, "UmbralMarketDB")
 	local rec = GetCharSelectionRecord(db)
@@ -344,20 +382,52 @@ function NS.GetSelectedHouse()
 		local info = NS.GetHouseInfo(rec.region, rec.set, rec.faction)
 		if info then return info end
 	end
-	local det = NS.DetectRealmDefaults()
+	local charKey = NS.GetRealmCharKey()
+	local live = rawget(_G, "UmbralMarketData")
+	local liveMeta = type(live) == "table" and live.meta or nil
 	local hasOtherChars = type(db) == "table" and type(db.realmSelectionByChar) == "table" and next(db.realmSelectionByChar) ~= nil
+	local legacyRec = type(db) == "table" and db.realmSelection or nil
+	local regVal = (type(GetCurrentRegionName) == "function" and select(2, pcall(GetCurrentRegionName)))
+		or (type(GetCurrentRegion) == "function" and select(2, pcall(GetCurrentRegion))) or ""
+	local facVal = (type(UnitFactionGroup) == "function" and select(2, pcall(UnitFactionGroup, "player"))) or ""
+	local realmVal = (type(GetRealmName) == "function" and select(2, pcall(GetRealmName))) or ""
+	local nowT = (type(GetTime) == "function" and GetTime()) or 0
+	if _defHouseInfo and _defHouseDb == db and _defHouseChar == charKey
+		and _defHouseLive == live and _defHouseLiveMeta == liveMeta
+		and _defHouseOther == hasOtherChars and _defHouseLegacy == legacyRec
+		and _defHouseReg == regVal and _defHouseFac == facVal and _defHouseRealm == realmVal
+		and _defHouseAt and nowT >= _defHouseAt and (nowT - _defHouseAt) < 1.0 then
+		return _defHouseInfo
+	end
+
+	local result
+	local det = NS.DetectRealmDefaults()
 	-- If this is a new character on a different faction/region, default to their own detected house
 	if hasOtherChars or det.factionDetected or det.regionDetected or det.setDetected then
 		local def = NS.GetInitialPickerDefaults()
 		local info = def and NS.GetHouseInfo(def.region, def.set, def.faction)
-		if info then return info end
+		if info then result = info end
 	end
-	local live = rawget(_G, "UmbralMarketData")
-	local liveKey = (type(live) == "table") and NS.HouseKeyFromMeta(live.meta) or nil
-	if liveKey and NS.REALM_HOUSES[liveKey] then
-		return NS.REALM_HOUSES[liveKey]
+	if not result then
+		local liveKey = (type(live) == "table") and NS.HouseKeyFromMeta(live.meta) or nil
+		if liveKey and NS.REALM_HOUSES[liveKey] then
+			result = NS.REALM_HOUSES[liveKey]
+		else
+			result = NS.REALM_HOUSES[DEFAULT_HOUSE_KEY]
+		end
 	end
-	return NS.REALM_HOUSES[DEFAULT_HOUSE_KEY]
+	_defHouseInfo = result
+	_defHouseDb = db
+	_defHouseChar = charKey
+	_defHouseLive = live
+	_defHouseLiveMeta = liveMeta
+	_defHouseOther = hasOtherChars
+	_defHouseLegacy = legacyRec
+	_defHouseReg = regVal
+	_defHouseFac = facVal
+	_defHouseRealm = realmVal
+	_defHouseAt = nowT
+	return result
 end
 
 function NS.GetSelectedHouseKey()
@@ -665,6 +735,7 @@ function NS.InvalidateDecodedHouse()
 	_decodedKey = nil
 	_decodedData = nil
 	_decodedSource = nil
+	ClearDefaultHouseCache()
 end
 
 function NS.GetHouseDataStatus(houseKey)

@@ -878,6 +878,23 @@ function ST:Create(parent)
 	end)
 	self.cbProfitPct:SetPoint("TOPLEFT", self.cbVendorBuy, "BOTTOMLEFT", 0, 0)
 
+	-- Alt characters: inventory from alts, and the alt mats mailing prompts.
+	self.cbIncludeAlts = MakeCheck(right, "Include alts (count alts in inventory totals)", "includeAlts", function()
+		if NS.AltMail and NS.AltMail.OnSettingChanged then NS.AltMail:OnSettingChanged() end
+	end)
+	self.cbIncludeAlts:SetPoint("TOPLEFT", self.cbProfitPct, "BOTTOMLEFT", 0, 0)
+	self.cbAltMail = MakeCheck(right, "Prompt alts to mail mats for queued crafts", "promptAltMail", function()
+		if NS.AltMail and NS.AltMail.OnSettingChanged then NS.AltMail:OnSettingChanged() end
+	end)
+	self.cbAltMail:SetPoint("TOPLEFT", self.cbIncludeAlts, "BOTTOMLEFT", 12, 0)
+	-- Compact the Dashboard & QoL rows slightly (24 -> 21) so both alt options fit above the
+	-- realm section even at the smallest window size.
+	for _, cb in ipairs({ self.cbDash, self.cbMinimap, self.cbTSM, self.cbHeaderGold, self.cbUmbralScan,
+		self.cbAHQueue, self.cbProfQueue, self.cbProfOverlay, self.cbVendorBuy, self.cbProfitPct,
+		self.cbIncludeAlts, self.cbAltMail }) do
+		if cb and cb.SetHeight then cb:SetHeight(21) end
+	end
+
 	-- Realm / Auction House picker & revert section
 	local rdiv = right:CreateTexture(nil, "ARTWORK")
 	rdiv:SetHeight(1)
@@ -977,6 +994,13 @@ function ST:Refresh()
 	Sync(self.cbProfOverlay)
 	Sync(self.cbVendorBuy)
 	Sync(self.cbProfitPct)
+	Sync(self.cbIncludeAlts)
+	Sync(self.cbAltMail)
+	if self.cbAltMail then
+		local altsOn = Get("includeAlts") ~= false
+		if self.cbAltMail.SetEnabled then self.cbAltMail:SetEnabled(altsOn) end
+		if self.cbAltMail.label then self.cbAltMail.label:SetTextColor(unpack(altsOn and C.text or C.textMuted or C.bronze)) end
+	end
 	local master = Get("tooltipEnabled") ~= false
 	if self.cbShift.SetEnabled then self.cbShift:SetEnabled(master) end
 	self.cbShift.label:SetTextColor(unpack(master and C.text or C.textMuted or C.bronze))

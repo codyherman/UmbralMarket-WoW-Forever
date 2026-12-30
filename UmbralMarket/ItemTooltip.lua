@@ -202,6 +202,13 @@ MarkCurrentChar = function(list, me, surname)
 	end
 end
 
+-- Settings > "Include alts" (default on). Off: only this character's own bags, bank, mail and auctions count.
+local function IncludeAlts()
+	if NS.GetSetting and NS.GetSetting("includeAlts") == false then return false end
+	return true
+end
+TT.IncludeAlts = IncludeAlts
+
 local function TSMInventory(id)
 	local db = rawget(_G, "TradeSkillMasterDB")
 	if type(db) ~= "table" then return nil end
@@ -209,10 +216,11 @@ local function TSMInventory(id)
 	local parts = { bags = 0, bank = 0, mail = 0, ah = 0 }
 	local foundMe, any = false, false
 	local key = "i:" .. id
+	local withAlts = IncludeAlts()
 	for _, e in ipairs(TSMInventoryTables(db, me, faction, realm)) do
 		do
 			local v, field, isMe = e.v, e.field, e.isMe
-			if true then
+			if withAlts or isMe then
 				local n = tonumber(v[key]) or 0
 				if field == "bagQuantity" then
 					any = true
@@ -277,6 +285,9 @@ function TT:GetOnHandLocations(id)
 		local meK, faction, realm = CurrentCharKey(db)
 		local key = "i:" .. id
 		for _, e in ipairs(TSMInventoryTables(db, meK, faction, realm)) do
+			if not e.isMe and not IncludeAlts() then
+				any = true
+			else
 			any = true
 			local n = tonumber(e.v[key]) or 0
 			local c = Char(e.who, e.isMe)
@@ -289,6 +300,7 @@ function TT:GetOnHandLocations(id)
 				c.mail = c.mail + n
 			elseif e.field == "auctionQuantity" then
 				c.ah = c.ah + n
+			end
 			end
 		end
 	end

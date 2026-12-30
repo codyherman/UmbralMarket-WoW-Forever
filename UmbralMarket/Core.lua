@@ -1,7 +1,7 @@
 -- Core namespace, Umbral Market bronze-and-gold palette, formatters, SavedVariables, and slash commands.
 local ADDON_NAME, NS = ...
 NS.name = ADDON_NAME
-NS.version = "1.2.2"
+NS.version = "1.2.3"
 
 local floor, abs, max, min = math.floor, math.abs, math.max, math.min
 
@@ -568,6 +568,33 @@ function NS.ResetCraftsColumns()
 	end
 end
 
+-- Repair the saved window size automatically; keep valid sizes chosen by the player.
+function NS.NormalizeSavedLayout()
+	local db = NS.db
+	if type(db) ~= "table" then return end
+	local function finite(v)
+		local n = tonumber(v)
+		if type(n) == "number" and n == n and n ~= math.huge and n ~= -math.huge then return n end
+		return nil
+	end
+	local sz = db.windowSize
+	if type(sz) ~= "table" then
+		sz = { DEFAULTS.windowSize[1], DEFAULTS.windowSize[2] }
+		db.windowSize = sz
+	end
+	local limits = { { 880, 1640 }, { 580, 1080 } }
+	for i = 1, 2 do
+		local n = finite(sz[i])
+		if not n then
+			n = DEFAULTS.windowSize[i]
+		else
+			n = max(limits[i][1], min(limits[i][2], floor(n + 0.5)))
+		end
+		if sz[i] ~= n then sz[i] = n end
+	end
+
+end
+
 function NS.ResetLayout()
 	NS.db.windowSize = { DEFAULTS.windowSize[1], DEFAULTS.windowSize[2] }
 	NS.db.windowPos = nil
@@ -605,6 +632,8 @@ NS.SETTING_DEFAULTS = {
 	showProfessionQueuePanel = true,
 	showProfessionOverlay = true,
 	promptVendorBuy = true,
+	includeAlts = true,
+	promptAltMail = true,
 	showProfitMarginPct = true,
 	-- v1.1.0: order of the Umbral Market lines in item tooltips (drag to reorder in Settings)
 	tooltipOrder = { "price", "avg7d", "sold", "myAvgSale", "myAvgBuy", "onHand", "craftProfit", "vendorBuy" },
@@ -1415,11 +1444,13 @@ end
 -- Spellbook checks: IsPlayerSpell / IsSpellKnown. Only a TRUE answer is trusted (see header).
 local function SpellKnownTrue(spell)
 	if not spell then return false end
-	for _, fn in ipairs({ IsPlayerSpell, IsSpellKnown }) do
-		if type(fn) == "function" then
-			local ok, v = pcall(fn, spell)
-			if ok and v then return true end
-		end
+	if type(IsPlayerSpell) == "function" then
+		local ok, v = pcall(IsPlayerSpell, spell)
+		if ok and v then return true end
+	end
+	if type(IsSpellKnown) == "function" then
+		local ok, v = pcall(IsSpellKnown, spell)
+		if ok and v then return true end
 	end
 	if C_SpellBook and type(C_SpellBook.IsSpellKnown) == "function" then
 		local ok, v = pcall(C_SpellBook.IsSpellKnown, spell)
@@ -1593,12 +1624,48 @@ end
 -- v1.0.6: a profession the character does not have can never have Known recipes. Removes every saved
 -- Known record that belongs only to such professions (saved window scans, spellbook hits, CraftProfit
 -- learned list, migrated v1.0.3/v1.0.4 data). Ids shared with a recipe of an owned profession stay.
-local function PurgeUnownedKnown(st)
-	local list = RecipeList()
-	if not st or not list then return false end
-	local owned = OwnedProfessions(st)
-	if not owned then return false end
-	local changed = false
+local purgeOwnerFor, purgeProdOwner, purgeNameOwner
+local purgeIdsFor, purgeIdsSig, purgeOwnedIds, purgeForeignIds
+local function GetPurgeOwnerMaps(list)
+	if purgeOwnerFor == list and purgeProdOwner and purgeNameOwner then
+		return purgeProdOwner, purgeNameOwner
+	end
+	local prodOwner, nameOwner = {}, {}
+	for _, rec in ipairs(list) do
+		local prof = (rec.prof and rec.prof ~= "") and rec.prof or "Other"
+		if rec.prod and rec.prod > 0 then
+			local po = prodOwner[rec.prod]
+			if not po then po = {}; prodOwner[rec.prod] = po end
+			po[prof] = true
+		end
+		if rec.name then
+			local low = rec.name:lower()
+			local lo = nameOwner[low]
+			if not lo then lo = {}; nameOwner[low] = lo end
+			lo[prof] = true
+			local n = NormName(rec.name)
+			if n then
+				local nk = "~" .. n
+				local no = nameOwner[nk]
+				if not no then no = {}; nameOwner[nk] = no end
+				no[prof] = true
+			end
+		end
+	end
+	purgeOwnerFor, purgeProdOwner, purgeNameOwner = list, prodOwner, nameOwner
+	return prodOwner, nameOwner
+end
+
+local function GetPurgeIdSets(list, owned)
+	local sigParts = {}
+	for p, v in pairs(owned) do
+		if v then sigParts[#sigParts + 1] = tostring(p) end
+	end
+	table.sort(sigParts)
+	local sig = table.concat(sigParts, "|")
+	if purgeIdsFor == list and purgeIdsSig == sig and purgeOwnedIds and purgeForeignIds then
+		return purgeOwnedIds, purgeForeignIds
+	end
 	local ownedIds, foreignIds = {}, {}
 	for _, rec in ipairs(list) do
 		local prof = (rec.prof and rec.prof ~= "") and rec.prof or "Other"
@@ -1606,6 +1673,17 @@ local function PurgeUnownedKnown(st)
 		if rec.spell and rec.spell > 0 then dst[rec.spell] = true end
 		if rec.id and rec.id > 0 then dst[rec.id] = true end
 	end
+	purgeIdsFor, purgeIdsSig, purgeOwnedIds, purgeForeignIds = list, sig, ownedIds, foreignIds
+	return ownedIds, foreignIds
+end
+
+local function PurgeUnownedKnown(st)
+	local list = RecipeList()
+	if not st or not list then return false end
+	local owned = OwnedProfessions(st)
+	if not owned then return false end
+	local changed = false
+	local ownedIds, foreignIds = GetPurgeIdSets(list, owned)
 	local function IsForeign(id) return id and foreignIds[id] and not ownedIds[id] end
 	for _, key in ipairs({ "learnedSpells", "learnedRecipes", "spells" }) do
 		local t = st[key]
@@ -1617,21 +1695,7 @@ local function PurgeUnownedKnown(st)
 	end
 	-- products / names recorded under a profession the character does not have, or recorded under the
 	-- wrong profession (a scan saved under another profession's name)
-	local prodOwner, nameOwner = {}, {}
-	for _, rec in ipairs(list) do
-		local prof = (rec.prof and rec.prof ~= "") and rec.prof or "Other"
-		if rec.prod and rec.prod > 0 then
-			prodOwner[rec.prod] = prodOwner[rec.prod] or {}
-			prodOwner[rec.prod][prof] = true
-		end
-		if rec.name then
-			local low = rec.name:lower()
-			nameOwner[low] = nameOwner[low] or {}
-			nameOwner[low][prof] = true
-			local n = NormName(rec.name)
-			if n then nameOwner["~" .. n] = nameOwner["~" .. n] or {}; nameOwner["~" .. n][prof] = true end
-		end
-	end
+	local prodOwner, nameOwner = GetPurgeOwnerMaps(list)
 	for prof, e in pairs(st.profs) do
 		local canon = NormalizeProfName(prof) or prof
 		if not owned[canon] then
@@ -1666,6 +1730,8 @@ function NS.ScanKnownSpells()
 	if not st then return false end
 	local changed = false
 	local profs = NS.GetPlayerProfessions()
+	local idx = IdIndex()
+	local spellIdx = idx and idx.spell
 	for _, rec in ipairs(list) do
 		local prof = (rec.prof and rec.prof ~= "") and rec.prof or "Other"
 		if profs and not profs[prof] then
@@ -1676,22 +1742,24 @@ function NS.ScanKnownSpells()
 		-- v1.0.6: a profession the character does not have never records Known recipes
 		local skip = profs and not profs[prof]
 		-- v1.0.4: only record positives; never write false and never mark a profession scanned here
-		if not skip and rec.id and st.spells[rec.id] ~= true and SpellKnownTrue(rec.id) then
-			st.spells[rec.id] = true
-			changed = true
-		end
-		if not skip and rec.spell and st.spells[rec.spell] ~= true and SpellKnownTrue(rec.spell) then
-			st.spells[rec.spell] = true
-			changed = true
-		end
-		if not skip and rec.spell and st.learnedSpells[rec.spell] ~= true and SpellKnownTrue(rec.spell) then
-			MarkRecipeLearned(st, rec)
-			changed = true
-		end
-		-- a recipe id that is not some other recipe's spell id identifies this recipe
-		if not skip and rec.id and st.learnedRecipes[rec.id] ~= true and not IdIndex().spell[rec.id] and SpellKnownTrue(rec.id) then
-			MarkRecipeLearned(st, rec)
-			changed = true
+		if not skip then
+			local spellKnown
+			if rec.spell and (st.spells[rec.spell] ~= true or st.learnedSpells[rec.spell] ~= true) then
+				spellKnown = SpellKnownTrue(rec.spell)
+				if spellKnown then
+					if st.spells[rec.spell] ~= true then st.spells[rec.spell] = true; changed = true end
+					if st.learnedSpells[rec.spell] ~= true then MarkRecipeLearned(st, rec); changed = true end
+				end
+			end
+			local needIdSpell = rec.id and st.spells[rec.id] ~= true
+			local needIdRecipe = rec.id and st.learnedRecipes[rec.id] ~= true and not (spellIdx and spellIdx[rec.id])
+			if needIdSpell or needIdRecipe then
+				local idKnown = (rec.id == rec.spell and spellKnown ~= nil) and spellKnown or SpellKnownTrue(rec.id)
+				if idKnown then
+					if needIdSpell then st.spells[rec.id] = true; changed = true end
+					if needIdRecipe then MarkRecipeLearned(st, rec); changed = true end
+				end
+			end
 		end
 	end
 	return changed
@@ -2906,7 +2974,8 @@ if CreateFrame then
 			if NS.db then
 				if event == "PLAYER_ENTERING_WORLD" then
 					NS.ScheduleKnownScan(1.0)
-				elseif event == "TRADE_SKILL_UPDATE" or event == "CRAFT_UPDATE" then
+				elseif event == "TRADE_SKILL_UPDATE" or event == "CRAFT_UPDATE"
+					or event == "SPELLS_CHANGED" or event == "SKILL_LINES_CHANGED" then
 					NS.ScheduleKnownScanCoalesced(nil)
 				else
 					NS.ScheduleKnownScan(nil)
@@ -2922,6 +2991,7 @@ if CreateFrame then
 			if type(UmbralMarketDB) ~= "table" then UmbralMarketDB = {} end
 			ApplyDefaults(UmbralMarketDB, DEFAULTS)
 			NS.db = UmbralMarketDB
+			NS.NormalizeSavedLayout()
 			NS.NormalizeFavorites()
 			NS.NormalizeMarketColumns()
 			-- v1.0.1: Cooldowns & Crafts moved from an Overview pill to its own tab
@@ -2957,6 +3027,21 @@ if CreateFrame then
 	SLASH_UMBRALMARKET3 = "/umbral"
 	SlashCmdList["UMBRALMARKET"] = function(msg)
 		local cmd = (msg or ""):lower():gsub("^%s+", ""):gsub("%s+$", "")
+		if cmd == "assignqueue" then
+			-- Alt mats mailing: queued crafts saved before owners were recorded have no owner.
+			local AM = NS.AltMail
+			if AM and AM.AssignUnownedToMe then
+				local ok, why = AM:AssignUnownedToMe()
+				if ok then
+					NS.Print("Queued crafts with no recorded owner are now assigned to this character.")
+				elseif why then
+					NS.Print(tostring(why))
+				else
+					NS.Print("No queued crafts are missing an owner.")
+				end
+			end
+			return
+		end
 		if cmd == "reset" then
 			NS.ResetLayout()
 			NS.Print("Window size, position, and column widths reset.")

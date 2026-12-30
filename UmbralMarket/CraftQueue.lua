@@ -656,6 +656,8 @@ function CQ:Add(recipeOrId, qty)
 	if qty <= 0 then return false end
 	local r = self:ResolveRecipe(recipeOrId)
 	if not r or not r.id then return false end
+	local amBefore
+	if NS.AltMail and NS.AltMail.BeforeAdd then amBefore = NS.AltMail:BeforeAdd(r) end
 	local q = EnsureQueueDB()
 	-- Dedupe by exact recipe (spell / row id), never by output item alone, so e.g.
 	-- Smelt Gold and Transmute: Iron to Gold stay separate entries with their own reagents.
@@ -668,6 +670,7 @@ function CQ:Add(recipeOrId, qty)
 			if r.name then entry.name = r.name end
 			if r.prof and r.prof ~= "Craft" then entry.prof = r.prof end
 			if r.icon then entry.icon = r.icon end
+			if amBefore and NS.AltMail.AfterAdd then pcall(NS.AltMail.AfterAdd, NS.AltMail, amBefore, entry, qty) end
 			self:NotifyChanged()
 			return true
 		end
@@ -681,6 +684,7 @@ function CQ:Add(recipeOrId, qty)
 		icon = r.icon,
 		count = qty,
 	}
+	if amBefore and NS.AltMail.AfterAdd then pcall(NS.AltMail.AfterAdd, NS.AltMail, amBefore, q[#q], qty) end
 	self:NotifyChanged()
 	return true
 end
@@ -689,11 +693,15 @@ end
 function CQ:SetQty(ref, qty)
 	qty = floor(tonumber(qty) or 0)
 	if type(ref) ~= "table" and not tonumber(ref) then return false end
+	-- Alt mats mailing: per-character queue ownership (AltMail.lua).
+	local amBefore
+	if NS.AltMail and NS.AltMail.BeforeSetQty then amBefore = NS.AltMail:BeforeSetQty(ref) end
 	if qty <= 0 then return self:Remove(ref) end
 	local q = EnsureQueueDB()
 	local hits = MatchEntries(q, ref)
 	if #hits > 0 then
 		q[hits[1]].count = qty
+		if amBefore and NS.AltMail.AfterSetQty then pcall(NS.AltMail.AfterSetQty, NS.AltMail, amBefore) end
 		self:NotifyChanged()
 		return true
 	end
@@ -720,6 +728,7 @@ function CQ:Clear()
 	local q = EnsureQueueDB()
 	local d = CQ.DirectDB and CQ.DirectDB() or {}
 	if #q == 0 and next(d) == nil then return false end
+	if NS.AltMail and NS.AltMail.NoteClear then pcall(NS.AltMail.NoteClear, NS.AltMail) end
 	for i = #q, 1, -1 do q[i] = nil end
 	for k in pairs(d) do d[k] = nil end
 	self.lastSearched = nil
@@ -1613,7 +1622,16 @@ end
 -- arrives within 0.25s of the previous decrement and does not name a different spell is now
 -- treated as the same craft. Two different recipes crafted back to back (Smelt Gold, then
 -- Transmute: Iron to Gold) still both count.
+local function EntryMatchesSpell(self, entry, wantSpell)
+	if entry.spell == wantSpell or entry.recipeId == wantSpell then return true end
+	if entry.spell ~= nil then return false end
+	local r = self:ResolveRecipe(entry)
+	return (r and r.spell == wantSpell) and true or false
+end
+
 function CQ:OnCraftCompleted(itemID, spellID, spellName)
+	local q = EnsureQueueDB()
+	if #q == 0 then return false end
 	local now = Clock()
 	local pc = self.pendingCraft
 	spellID = tonumber(spellID)
@@ -1628,15 +1646,13 @@ function CQ:OnCraftCompleted(itemID, spellID, spellName)
 			return false
 		end
 	end
-	local q = EnsureQueueDB()
 	-- Prefer the exact recipe (spell) over the output item, which can be shared by
 	-- several queued recipes (e.g. Smelt Gold + Transmute: Iron to Gold).
 	local target, matchedBySpell
 	local wantSpell = spellID or (pc and pc.spell)
 	if wantSpell then
 		for _, entry in ipairs(q) do
-			local r = self:ResolveRecipe(entry)
-			if (r and r.spell == wantSpell) or entry.spell == wantSpell or entry.recipeId == wantSpell then
+			if EntryMatchesSpell(self, entry, wantSpell) then
 				target = entry
 				matchedBySpell = true
 				break
@@ -1645,8 +1661,7 @@ function CQ:OnCraftCompleted(itemID, spellID, spellName)
 	end
 	if not target and pc and pc.spell and pc.spell ~= wantSpell then
 		for _, entry in ipairs(q) do
-			local r = self:ResolveRecipe(entry)
-			if r and r.spell == pc.spell then target = entry; break end
+			if EntryMatchesSpell(self, entry, pc.spell) then target = entry; break end
 		end
 	end
 	-- Output-item fallback only for the craft we started, or for a crafted-result event that
